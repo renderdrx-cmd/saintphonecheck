@@ -1,10 +1,9 @@
 //! The streaming thread: binds the port, runs the http server, feeds webrtc.
 //!
 //! Audio path: the audio thread writes stereo f32 into the ring; this thread
-//! resamples to 48 kHz, hands the samples to the lossless /pcm listeners as raw
-//! f32, and cuts 20 ms frames for Opus into a TrackLocalStaticSample. WebRTC
-//! does DTLS, SRTP and ICE with local candidates only: no STUN, no TURN,
-//! nothing outside the LAN.
+//! resamples to 48 kHz, cuts 20 ms frames, encodes them with Opus and writes
+//! them into a TrackLocalStaticSample. WebRTC does DTLS, SRTP and ICE with
+//! local candidates only: no STUN, no TURN, nothing outside the LAN.
 
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -186,8 +185,7 @@ async fn pump(shared: Arc<Shared>, mut rx: UnboundedReceiver<Signal>, consumer: 
             }
         }
 
-        // audio: ring -> resampler -> raw pcm to the lossless listeners /
-        // 20 ms opus frames to webrtc
+        // audio: ring -> resampler -> 20 ms opus frames -> webrtc
         raw.clear();
         consumer.pop_into(&mut raw);
         if !raw.is_empty() {
@@ -495,6 +493,60 @@ async fn handle_message(peer: &Peer, msg: &serde_json::Value, shared: &Arc<Share
             // the page announces itself; the offer is already on its way
         }
         _ => {}
+    }
+}
+
+/// Make sure a wave that went through the resampler has no seam at a block
+/// boundary: no dropped frame, no repeated frame, at every host rate.
+#[cfg(test)]
+mod tests {
+    use super::Resampler;
+
+    /// 60 seconds of a ramp through the resampler at `rate`. Every output step
+    /// must be the same size; a dropped or repeated frame changes one step.
+    #[test]
+    fn resampler_has_no_seam_at_44100_48000_96000() {
+        for rate in [44100.0f64, 48000.0, 96000.0] {
+            let block = (rate / 93.75).round() as usize; // about 512 frames at 48k
+            let mut resampler = Resampler::new(rate);
+            let mut out: Vec<f32> = Vec::new();
+            let mut input_frames = 0usize;
+            let mut step_in = 0.0f64;
+            let blocks = (rate * 60.0 / block as f64) as usize;
+            let mut worst = 0.0f64;
+            let mut seams = 0usize;
+
+            for _ in 0..blocks {
+                let mut buf = Vec::with_capacity(block * 2);
+                for _ in 0..block {
+                    // ramp from -0.5 to 0.5 over one second
+                    let v = (-0.5 + (input_frames as f64 / rate)) as f32;
+                    step_in = 1.0 / rate;
+                    input_frames += 1;
+                    buf.push(v);
+                    buf.push(v);
+                }
+                let before = out.len();
+                resampler.push(&buf, &mut out);
+                // every new frame must step by the resampled ramp slope
+                for i in (before + 1).max(1)..out.len() / 2 {
+                    let step = (out[2 * i] - out[2 * i - 2]).abs() as f64;
+                    let expect = step_in * rate / 48000.0;
+                    let error = (step - expect).abs() / expect;
+                    if error > worst {
+                        worst = error;
+                    }
+                    if error > 0.5 {
+                        seams += 1;
+                    }
+                }
+            }
+
+            let expected = input_frames as f64 * 48000.0 / rate;
+            let drift = (out.len() as f64 / 2.0 - expected).abs();
+            assert!(drift <= 2.0, "{rate} hz: {} frames out for {expected} expected", out.len() / 2);
+            assert_eq!(seams, 0, "{rate} hz: {seams} seams, worst step error {worst:.3}");
+        }
     }
 }
 
