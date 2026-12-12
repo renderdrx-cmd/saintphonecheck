@@ -48,7 +48,7 @@ await phone.goto(BASE + '/');
 await phone.click('#listen');
 
 const samples = [];
-for (let i = 0; i < 20; i++) {
+for (let i = 0; i < 18; i++) {
   await phone.waitForTimeout(1000);
   const m = await phone.evaluate(() => (window.__mix ? window.__mix() : null));
   const s = sender
@@ -75,20 +75,43 @@ const stat = (list) => {
   };
 };
 
+const audio = stat(nums('audio'));
+const bytes = (dbg && dbg.inbound && dbg.inbound.bytesReceived) || 0;
+const packets = (dbg && dbg.inbound && dbg.inbound.packetsReceived) || 0;
+
 const out = {
   measuredIn: 'chromium headless, phone page emulated with an iPhone user agent and viewport, both pages on one computer (loopback network)',
   userAgent,
+  sampleCount: audio ? audio.n : 0,
   connectedState: samples[samples.length - 1].m && samples[samples.length - 1].m.state,
-  audioDelayMs: stat(nums('audio')),
+  audioDelayMs: audio,
   dataChannelRttMs: stat(nums('rtt')),
+  audioReceived: { bytes, packets },
   senderChannels: samples[samples.length - 1].s && samples[samples.length - 1].s.channels,
   codec: dbg && dbg.codec,
   audioContext: dbg && dbg.ctx,
-  outputTimestamp: dbg && dbg.outTs,
   inbound: dbg && dbg.inbound,
-  pageRtts: samples[samples.length - 1].m && samples[samples.length - 1].m.rtts,
   log,
 };
 
 console.log(JSON.stringify(out, null, 2));
+
+const last = samples[samples.length - 1].m || {};
+console.log('');
+console.log('phone state: ' + (last.state || 'unknown') + ' · connection: ' + (last.conn || 'unknown'));
+console.log('audio received: ' + bytes + ' bytes, ' + packets + ' packets');
+if (audio) {
+  console.log(
+    'audio delay over ' + audio.n + ' samples: min ' + audio.min + ' ms · median ' +
+      audio.median + ' ms · max ' + audio.max + ' ms',
+  );
+} else {
+  console.log('audio delay: no samples');
+}
+
 await browser.close();
+
+if (bytes === 0 || packets === 0 || !audio) {
+  console.error('\nno audio arrived on the phone page');
+  process.exit(1);
+}

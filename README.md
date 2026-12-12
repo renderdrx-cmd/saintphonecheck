@@ -53,20 +53,19 @@ the github actions workflow builds the windows x64 bundle and uploads
 - `cargo run --bin streamtest` — headless run of the same engine the plug-in
   uses, with a 440 hz test tone instead of the daw.
 
-## measured
+## known limits
 
-browser to browser through `tools/server.js`, chromium headless, phone page
-emulated with an iphone user agent, both pages on one computer (loopback):
-audio delay median 42 ms (41–43 ms), data channel round trip 1 ms, opus 48 khz
-stereo confirmed.
+measured here: chromium headless with an iphone user agent, phone page against
+`cargo run --bin streamtest`, which runs the same engine the plug-in runs
+(ring, resampler, opus, webrtc peer, http server).
 
-the plug-in path itself is **not yet proven end to end**: the plug-in serves the
-page and the webrtc offer, answer and ice all complete, but the dtls handshake
-between `webrtc` 0.11 (webrtc-rs) and current chromium fails, so no audio
-arrived in the test. the next step is the 0.21 api of webrtc-rs, which is a
-rewrite of `src/stream.rs`.
+- audio delay on the phone page: min 41 ms, median 41 ms, max 43 ms, 16 samples
+- data channel round trip: 1 ms
+- received on the page: 91 579 bytes, 1 131 opus packets, 48 khz stereo
+- both ends ran on one computer, so the network part is loopback. over wifi
+  expect a few milliseconds more.
 
-## not tested
+not tested:
 
 - a real daw on windows (fl studio, ableton, cubase, reaper, studio one,
   bitwig): no windows machine here. the vst3 is built by ci.
