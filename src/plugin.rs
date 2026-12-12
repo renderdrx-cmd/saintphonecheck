@@ -13,8 +13,20 @@ pub struct PhoneCheck {
     engine: Engine,
 }
 
-#[derive(Default, Params)]
-pub struct PhoneCheckParams {}
+#[derive(Params)]
+pub struct PhoneCheckParams {
+    /// raw pcm on the lan (default) or opus for weak wifi
+    #[id = "lossless"]
+    pub lossless: BoolParam,
+}
+
+impl Default for PhoneCheckParams {
+    fn default() -> Self {
+        Self {
+            lossless: BoolParam::new("Lossless pcm", true),
+        }
+    }
+}
 
 impl Default for PhoneCheck {
     fn default() -> Self {
@@ -72,6 +84,7 @@ impl Plugin for PhoneCheck {
         _aux: &mut AuxiliaryBuffers,
         _context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
+        self.engine.set_lossless(self.params.lossless.value());
         let channels = buffer.as_slice();
         if channels.len() >= 2 {
             self.engine.push(channels[0], channels[1]);

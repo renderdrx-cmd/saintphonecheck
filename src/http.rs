@@ -1,5 +1,6 @@
-//! The tiny http server that the phone page talks to: the page itself, and the
-//! four signalling endpoints the page already used with the test streamer.
+//! The tiny http server that the phone page talks to: the page itself, the
+//! four signalling endpoints the page already used with the test streamer, and
+//! /pcm, the raw stream the lossless path plays.
 //! Plain http, plain std threads, no dependencies.
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -116,13 +117,57 @@ fn handle(mut stream: TcpStream, tx: UnboundedSender<Signal>, shared: Arc<Shared
         ("POST", "/api/join") => join(&mut stream, &tx, &shared),
         ("POST", "/api/send") => forward(&mut stream, &tx, &body),
         ("POST", "/api/leave") => leave(&mut stream, &shared),
+        ("GET", "/pcm") => pcm(stream, &shared),
         ("GET", "/api/info") => {
             let address = shared.address.lock().unwrap().clone();
-            reply_json(&mut stream, 200, &serde_json::json!({ "phone": address, "peer": true }));
+            let lossless = shared.lossless.load(Ordering::Relaxed);
+            reply_json(
+                &mut stream,
+                200,
+                &serde_json::json!({
+                    "phone": address,
+                    "peer": true,
+                    "path": if lossless { "lossless" } else { "opus" },
+                    "listeners": shared.pcm_clients.lock().unwrap().len()
+                }),
+            );
         }
         ("GET", "/favicon.ico") => reply(&mut stream, 204, "text/plain", b""),
         _ => reply_json(&mut stream, 404, &serde_json::json!({ "error": "not found" })),
     }
+}
+
+/// Raw pcm: 48 khz stereo f32, little endian, no header, until the client
+/// leaves. A plain http body, so the page reads it with fetch().body like any
+/// other stream. Nothing is compressed or processed on the way.
+fn pcm(mut stream: TcpStream, shared: &Arc<Shared>) {
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<bytes::Bytes>(32);
+    shared.pcm_clients.lock().unwrap().push((id, tx));
+
+    let head = "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncache-control: no-store\r\nconnection: close\r\n\r\n";
+    if stream.write_all(head.as_bytes()).is_err() {
+        shared.pcm_clients.lock().unwrap().retain(|(cid, _)| *cid != id);
+        return;
+    }
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    loop {
+        if shared.stopped() {
+            break;
+        }
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(chunk) => {
+                if stream.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    shared.pcm_clients.lock().unwrap().retain(|(cid, _)| *cid != id);
 }
 
 fn query_value(query: &str, key: &str) -> Option<String> {
