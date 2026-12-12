@@ -1,0 +1,39 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows-x64:
+    name: windows x64 vst3
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: build the vst3
+        run: cargo build --release --features plugin
+
+      - name: make the vst3 bundle
+        shell: pwsh
+        run: |
+          $bundle = "saintphonecheck.vst3"
+          New-Item -ItemType Directory -Force -Path "$bundle/Contents/x86_64-win" | Out-Null
+          Copy-Item "target/release/saintphonecheck.dll" "$bundle/Contents/x86_64-win/saintphonecheck.vst3"
+          Compress-Archive -Path $bundle -DestinationPath "saintphonecheck-windows-x64.zip" -Force
+          Get-ChildItem -Recurse $bundle | Select-Object FullName, Length
+
+      - name: upload the bundle and the zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: saintphonecheck-windows-x64
+          if-no-files-found: error
+          path: |
+            saintphonecheck-windows-x64.zip
+            saintphonecheck.vst3/Contents/x86_64-win/saintphonecheck.vst3
