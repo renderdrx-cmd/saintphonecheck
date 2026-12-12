@@ -107,6 +107,13 @@ pub struct Shared {
     pub sample_rate: AtomicU32,
     /// how far the last handshake got
     pub report: Report,
+    /// send the mix as raw pcm (default) or as opus
+    pub lossless: AtomicBool,
+    /// open `/pcm` listeners, with the id used to remove them again
+    pub pcm_clients: Mutex<Vec<(u64, std::sync::mpsc::SyncSender<bytes::Bytes>)>>,
+    /// pcm chunks sent to listeners, and chunks dropped because one fell behind
+    pub pcm_sent: AtomicU64,
+    pub pcm_dropped: AtomicU64,
 }
 
 impl Shared {
@@ -120,6 +127,10 @@ impl Shared {
             stop: AtomicBool::new(false),
             sample_rate: AtomicU32::new(48000),
             report: Report::default(),
+            lossless: AtomicBool::new(true),
+            pcm_clients: Mutex::new(Vec::new()),
+            pcm_sent: AtomicU64::new(0),
+            pcm_dropped: AtomicU64::new(0),
         })
     }
 

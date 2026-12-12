@@ -30,6 +30,11 @@ impl Engine {
         }
     }
 
+    /// The plug-in's lossless switch. The page reads it from `/api/info`.
+    pub fn set_lossless(&self, value: bool) {
+        self.shared.lossless.store(value, Ordering::Relaxed);
+    }
+
     pub fn set_sample_rate(&mut self, rate: f32) {
         if rate > 0.0 {
             self.shared
