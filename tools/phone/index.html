@@ -1,0 +1,500 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<title>tap to listen</title>
+<style>
+  :root{
+    --bg:#0e0e0e;
+    --fg:#e9e9e9;
+    --mid:#8a8a8a;
+    --dim:#6f6f6f;
+    --line:#2c2c2c;
+  }
+  @media (prefers-color-scheme: light){
+    :root{
+      --bg:#f4f4f2;
+      --fg:#141414;
+      --mid:#5f5f5f;
+      --dim:#5f5f5f;
+      --line:#dcdcda;
+    }
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0}
+  body{
+    min-height:100dvh;
+    display:flex;
+    flex-direction:column;
+    align-items:center;
+    justify-content:center;
+    background:var(--bg);
+    color:var(--fg);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+    font-size:16px;
+    line-height:1.5;
+    padding:24px calc(20px + env(safe-area-inset-right)) calc(96px + env(safe-area-inset-bottom)) calc(20px + env(safe-area-inset-left));
+    -webkit-font-smoothing:antialiased;
+    -webkit-tap-highlight-color:transparent;
+    overflow:hidden;
+  }
+  main{width:100%;max-width:320px}
+  #listen{
+    -webkit-appearance:none;
+    appearance:none;
+    display:block;
+    width:100%;
+    padding:30px 16px;
+    background:transparent;
+    color:var(--fg);
+    border:1px solid var(--line);
+    border-radius:2px;
+    font:inherit;
+    font-size:15px;
+    letter-spacing:.02em;
+    cursor:pointer;
+    transition:color 120ms linear, border-color 120ms linear;
+  }
+  #listen:hover,
+  #listen:focus-visible,
+  #listen:active{
+    color:var(--mid);
+    border-color:var(--mid);
+    outline:none;
+  }
+  #state{
+    margin:22px 0 0;
+    text-align:center;
+    color:var(--mid);
+    font-size:11px;
+    letter-spacing:.3em;
+    font-variant-numeric:tabular-nums;
+  }
+  #latency{
+    margin:6px 0 0;
+    text-align:center;
+    color:var(--dim);
+    font-size:11px;
+    letter-spacing:.05em;
+    font-variant-numeric:tabular-nums;
+  }
+  footer{
+    position:fixed;
+    left:0;
+    right:0;
+    bottom:calc(18px + env(safe-area-inset-bottom));
+    text-align:center;
+    padding:0 24px;
+  }
+  .tip{
+    margin:0;
+    color:var(--dim);
+    font-size:11px;
+    letter-spacing:.03em;
+  }
+  .help{
+    margin:7px 0 0;
+    color:var(--dim);
+    font-size:10px;
+    line-height:1.6;
+    letter-spacing:.02em;
+  }
+  [hidden]{display:none !important}
+</style>
+</head>
+<body>
+<main>
+  <button id="listen" type="button">tap to listen</button>
+  <p id="state" hidden>lost</p>
+  <p id="latency" hidden>latency: —</p>
+</main>
+<footer>
+  <p class="tip">no sound? check the silent switch</p>
+  <p class="help" id="help">still nothing? turn the silent switch off and raise the volume.</p>
+</footer>
+<script>
+(function () {
+  'use strict';
+
+  var stateEl = document.getElementById('state');
+  var latEl = document.getElementById('latency');
+  var helpEl = document.getElementById('help');
+  var listenEl = document.getElementById('listen');
+
+  var sid = null;
+  var pc = null;
+  var dc = null;
+  var ac = null;          // AudioContext that plays the stream and reports the output timestamp
+  var srcNode = null;     // MediaStreamAudioSourceNode
+  var playing = false;
+  var rtts = [];          // last round-trip samples, ms
+  var pings = 0;
+  var lastPingAt = 0;
+  var meter = null;
+  var lastBytes = 0;
+  var idleTicks = 0;
+  var pending = [];       // ICE candidates that arrived before the peer connection
+  var audioEl = null;
+
+  // ---- small helpers ------------------------------------------------------
+
+  function post(path, body) {
+    return fetch(path, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      cache: 'no-store'
+    }).then(function (r) { return r.json(); });
+  }
+
+  function sleep(ms) {
+    return new Promise(function (r) { setTimeout(r, ms); });
+  }
+
+  function setState(text) {
+    if (stateEl.textContent === text && !stateEl.hidden) return;
+    stateEl.hidden = false;
+    stateEl.textContent = text;
+  }
+
+  // ---- audio output -------------------------------------------------------
+  // The tap is the only moment iOS lets a page start audio, so everything that
+  // makes sound is built inside the click handler.
+
+  function makeContext() {
+    try {
+      return new AudioContext({ latencyHint: 'interactive', sampleRate: 48000 });
+    } catch (e) {
+      try { return new AudioContext({ latencyHint: 'interactive' }); } catch (e2) { return null; }
+    }
+  }
+
+  function attach(stream) {
+    var ok = false;
+    if (ac) {
+      try {
+        if (srcNode) { try { srcNode.disconnect(); } catch (e) {} }
+        srcNode = ac.createMediaStreamSource(stream);
+        srcNode.connect(ac.destination);
+        ok = true;
+      } catch (e) {
+        srcNode = null;
+      }
+    }
+    if (!ok) {
+      // fallback: play the stream with a media element (no output timestamp then)
+      audioEl = audioEl || document.createElement('audio');
+      audioEl.autoplay = true;
+      audioEl.setAttribute('playsinline', '');
+      audioEl.srcObject = stream;
+      audioEl.style.cssText = 'position:fixed;width:1px;height:1px;opacity:0;pointer-events:none';
+      if (!audioEl.parentNode) document.body.appendChild(audioEl);
+      var p = audioEl.play();
+      if (p && p.catch) p.catch(function () {});
+    }
+    if (ac && ac.state !== 'running') { var q = ac.resume(); if (q && q.catch) q.catch(function () {}); }
+    playing = true;
+    setState('streaming');
+  }
+
+  // ---- latency ------------------------------------------------------------
+  // audio delay = network one way (rtt / 2) + jitter buffer + decode + output
+  // buffer. The output part comes from AudioContext.getOutputTimestamp():
+  // contextTime is the sample the speaker is playing now, currentTime is the
+  // sample the mixer has reached. The gap between them is the audio delay the
+  // page cannot remove.
+
+  function outputDelay() {
+    if (!ac || typeof ac.getOutputTimestamp !== 'function') return 0;
+    var ts = ac.getOutputTimestamp();
+    if (!ts || !ts.contextTime || !ts.performanceTime) return 0;
+    return Math.max(0, (ac.currentTime - ts.contextTime) * 1000);
+  }
+
+  function tick() {
+    var now = performance.now();
+    if (dc && dc.readyState === 'open' && now - lastPingAt > 500) {
+      lastPingAt = now;
+      pings++;
+      try { dc.send(JSON.stringify({ t: now, n: pings })); } catch (e) {}
+    }
+    measure();
+  }
+
+  function measure() {
+    var rtt = rtts.length ? Math.round(Math.min.apply(null, rtts)) : null;
+    var out = outputDelay();
+    var jb = 0;
+    var dec = 0;
+    var bytes = lastBytes;
+
+    if (!pc) {
+      draw(rtt, null);
+      return;
+    }
+
+    pc.getStats().then(function (report) {
+      report.forEach(function (r) {
+        if (r.type !== 'inbound-rtp') return;
+        if (r.kind !== 'audio' && r.mediaType !== 'audio') return;
+        if (r.jitterBufferEmittedCount) jb = (r.jitterBufferDelay / r.jitterBufferEmittedCount) * 1000;
+        if (r.framesDecoded) dec = (r.totalDecodeTime / r.framesDecoded) * 1000;
+        bytes = r.bytesReceived || 0;
+      });
+
+      var audio = Math.round(out + jb + dec + (rtt ? rtt / 2 : 0));
+      draw(rtt, audio);
+
+      if (bytes > lastBytes && bytes > 0) {
+        idleTicks = 0;
+        setState('streaming');
+      } else if (playing || pc.connectionState === 'connected') {
+        idleTicks++;
+        if (idleTicks > 3 && pc.connectionState !== 'connected') setState('lost');
+        else if (idleTicks > 3) setState('connected');
+      }
+      lastBytes = bytes;
+    }).catch(function () { draw(rtt, null); });
+  }
+
+  var shown = null;
+  var last = { audio: null, rtt: null };
+  function draw(rtt, audio) {
+    last = { audio: audio, rtt: rtt };
+    var text = 'latency: ' + (audio == null ? '—' : audio) + ' ms audio · ' + (rtt == null ? '—' : rtt) + ' ms rtt';
+    if (text === shown) return;
+    shown = text;
+    latEl.hidden = false;
+    latEl.textContent = text;
+  }
+
+  // ---- signalling ---------------------------------------------------------
+
+  function poll() {
+    (async function loop() {
+      while (sid) {
+        var r;
+        try {
+          var res = await fetch('/api/poll?sid=' + encodeURIComponent(sid), { cache: 'no-store' });
+          if (!res.ok) throw new Error('poll ' + res.status);
+          r = await res.json();
+        } catch (e) {
+          await sleep(800);
+          continue;
+        }
+        for (var i = 0; i < r.messages.length; i++) {
+          try { await onMessage(r.messages[i]); } catch (e) {}
+        }
+      }
+    })();
+  }
+
+  var gotM = [];
+
+  async function onMessage(m) {
+    if (!m || !m.type) return;
+    gotM.push(m.type);
+
+    if (m.type === 'peer') {
+      if (!pc) post('/api/send', { sid: sid, msg: { type: 'ready' } });
+      return;
+    }
+
+    if (m.type === 'offer') {
+      await answer(m.sdp);
+      return;
+    }
+
+    if (m.type === 'candidate') {
+      if (!m.c) return;
+      if (pc && pc.remoteDescription && pc.remoteDescription.type) {
+        pc.addIceCandidate(m.c).catch(function (e) { console.warn('candidate failed', e && e.message); });
+      } else {
+        pending.push(m.c);
+      }
+      return;
+    }
+
+    if (m.type === 'peer-left') {
+      closePc();
+      setState('lost');
+    }
+  }
+
+  function closePc() {
+    if (pc) { try { pc.close(); } catch (e) {} }
+    pc = null;
+    dc = null;
+    playing = false;
+    lastBytes = 0;
+    idleTicks = 0;
+    if (meter) { clearInterval(meter); meter = null; }
+  }
+
+  function preferOpus(transceivers) {
+    if (!window.RTCPeerConnection || !window.RTCRtpSender || !RTCRtpSender.getCapabilities) return;
+    var caps = RTCRtpSender.getCapabilities('audio');
+    if (!caps || !caps.codecs) return;
+    var opus = caps.codecs.filter(function (c) { return /opus/i.test(c.mimeType); });
+    if (!opus.length) return;
+    transceivers.forEach(function (t) {
+      if (t.setCodecPreferences) { try { t.setCodecPreferences(opus); } catch (e) {} }
+    });
+  }
+
+  async function answer(sdp) {
+    closePc();
+    pending = [];
+
+    pc = new RTCPeerConnection({ iceServers: [], bundlePolicy: 'max-bundle' });
+
+    pc.onicecandidate = function (e) {
+      if (!e.candidate) return;
+      post('/api/send', {
+        sid: sid,
+        msg: { type: 'candidate', c: e.candidate.toJSON ? e.candidate.toJSON() : e.candidate }
+      }).catch(function () {});
+    };
+
+    pc.ondatachannel = function (e) {
+      dc = e.channel;
+      dc.onmessage = function (ev) {
+        var m;
+        try { m = JSON.parse(ev.data); } catch (err) { return; }
+        if (m && typeof m.t === 'number') {
+          rtts.push(performance.now() - m.t);
+          if (rtts.length > 5) rtts.shift();
+        }
+      };
+    };
+
+    pc.ontrack = function (e) {
+      var stream = (e.streams && e.streams[0]) || new MediaStream([e.track]);
+      attach(stream);
+    };
+
+    pc.onconnectionstatechange = function () {
+      var s = pc.connectionState;
+      if (s === 'failed' || s === 'disconnected' || s === 'closed') setState('lost');
+      else if (s === 'connected') { if (!playing) setState('connected'); }
+    };
+
+    preferOpus([pc.addTransceiver('audio', { direction: 'recvonly' })]);
+
+    try {
+      await pc.setRemoteDescription(sdp);
+    } catch (e) {
+      console.warn('setRemoteDescription failed', e && e.message);
+      throw e;
+    }
+
+    for (var i = 0; i < pending.length; i++) {
+      try { await pc.addIceCandidate(pending[i]); } catch (e) { console.warn('candidate failed', e && e.message); }
+    }
+    pending = [];
+
+    try {
+      await pc.setLocalDescription(await pc.createAnswer());
+    } catch (e) {
+      console.warn('setLocalDescription failed', e && e.message);
+      throw e;
+    }
+    post('/api/send', { sid: sid, msg: { type: 'answer', sdp: pc.localDescription } });
+
+    // ask for the smallest playout buffer the browser will give us
+    try {
+      var rcv = pc.getReceivers()[0];
+      if (rcv) { rcv.playoutDelayHint = 0; rcv.jitterBufferTarget = 0; }
+    } catch (e) {}
+
+    if (!meter) meter = setInterval(tick, 700);
+  }
+
+  // ---- boot ---------------------------------------------------------------
+
+  async function boot() {
+    if (!ac) ac = makeContext();
+    if (ac) {
+      try { await ac.resume(); } catch (e) {}
+    }
+
+    setState('lost');
+    latencyVisible();
+
+    if (sid) {
+      // a second tap: resume audio and keep the session
+      if (pc && dc && dc.readyState === 'open') return;
+      return;
+    }
+
+    try {
+      var j = await post('/api/join', { role: 'receiver' });
+      sid = j.sid;
+      poll();
+      if (j.peer) post('/api/send', { sid: sid, msg: { type: 'ready' } });
+    } catch (e) {
+      setState('lost');
+    }
+  }
+
+  function latencyVisible() {
+    if (!latEl.textContent) latEl.textContent = 'latency: —';
+    latEl.hidden = false;
+  }
+
+  listenEl.addEventListener('click', function () {
+    listenEl.blur();
+    boot();
+  });
+
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible' && ac && ac.state === 'suspended') {
+      ac.resume().catch(function () {});
+    }
+  });
+
+  // measurement hooks for the desktop test script; harmless for the page
+  window.__mix = function () {
+    return { state: stateEl.textContent, text: latEl.textContent, rtts: rtts.slice(), bytes: lastBytes, playing: playing, sid: !!sid,       conn: pc && pc.connectionState,
+      ice: pc && pc.iceConnectionState,
+      gather: pc && pc.iceGatheringState,
+      got: gotM.slice(),
+      lat: last
+    };
+  };
+
+  window.__dbg = async function () {
+    if (!pc) return null;
+    var report = await pc.getStats();
+    var inbound = null;
+    var codec = null;
+    report.forEach(function (r) {
+      if (r.type === 'inbound-rtp' && (r.kind === 'audio' || r.mediaType === 'audio')) inbound = r;
+      if (r.type === 'codec' && /opus/i.test(r.mimeType || '')) {
+        codec = { mimeType: r.mimeType, clockRate: r.clockRate, channels: r.channels, fmtp: r.sdpFmtpLine };
+      }
+    });
+    var ts = ac && ac.getOutputTimestamp ? ac.getOutputTimestamp() : null;
+    return {
+      conn: pc.connectionState,
+      outTs: ts,
+      ctx: ac ? { state: ac.state, sampleRate: ac.sampleRate, baseLatency: ac.baseLatency, currentTime: ac.currentTime } : null,
+      inbound: inbound ? {
+        jitterBufferDelay: inbound.jitterBufferDelay,
+        jitterBufferEmittedCount: inbound.jitterBufferEmittedCount,
+        framesDecoded: inbound.framesDecoded,
+        totalDecodeTime: inbound.totalDecodeTime,
+        bytesReceived: inbound.bytesReceived,
+        packetsReceived: inbound.packetsReceived,
+        totalSamplesReceived: inbound.totalSamplesReceived,
+        concealmentEvents: inbound.concealmentEvents
+      } : null,
+      codec: codec
+    };
+  };
+})();
+</script>
+</body>
+</html>
