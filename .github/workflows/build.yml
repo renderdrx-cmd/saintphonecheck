@@ -8,7 +8,7 @@ on:
 
 env:
   # the release this build feeds; bump it with the tag
-  VERSION: 0.1.0
+  VERSION: 0.2.0
 
 jobs:
   windows-x64:
@@ -54,7 +54,7 @@ jobs:
             "",
             "1. copy the folder saintphonecheck.vst3 into C:\Program Files\Common Files\VST3\",
             "2. start it in your daw, allow the firewall prompt for private networks",
-            "3. open the editor and scan the qr code with the phone on the same wifi, then tap `"tap to listen`"",
+            "3. open the editor and scan the qr code with the phone on the same wifi",
             "",
             "to remove it: delete saintphonecheck.vst3 from C:\Program Files\Common Files\VST3\"
           )

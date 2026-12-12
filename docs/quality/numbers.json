@@ -1,0 +1,23 @@
+{
+  "label": "lossless pcm, frames the phone page received",
+  "source": {
+    "rate": 48000,
+    "channels": 2,
+    "samples": 288000
+  },
+  "received": {
+    "rate": 48000,
+    "channels": 2,
+    "samples": 293664
+  },
+  "blocks": 15,
+  "blockSamples": 12000,
+  "bitExactBlocks": 13,
+  "medianSnrDb": 88.1,
+  "minSnrDb": 7.71,
+  "maxSnrDb": 88.14,
+  "medianMaxDiffLsb": 1.0,
+  "comparedSamples": 180000,
+  "firstLagSamples": 107905,
+  "bitrateKbps": 2884.0
+}

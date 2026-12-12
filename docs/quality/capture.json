@@ -1,0 +1,20 @@
+{
+  "path": "lossless",
+  "seconds": 6.58,
+  "recordedFrames": 311296,
+  "receivedFrames": 293664,
+  "recordedRate": 48000,
+  "wireKbps": 2884.6,
+  "state": "playing",
+  "pcm": {
+    "connected": true,
+    "queuedMs": 25,
+    "underruns": 1,
+    "trims": 0,
+    "errors": 0,
+    "startErrors": 0
+  },
+  "log": [
+    "phone: The ScriptProcessorNode is deprecated. Use AudioWorkletNode instead. (https://bit.ly/audio-worklet)"
+  ]
+}
