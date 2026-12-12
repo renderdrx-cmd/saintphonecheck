@@ -4,17 +4,24 @@
 //!
 //!   cargo run --release --bin streamtest
 //!   SPC_WAV=docs/quality/source.wav cargo run --release --bin streamtest
+//!   SPC_RATE=44100 cargo run --release --bin streamtest   (44.1 / 48 / 88.2 / 96 khz)
 
 use std::f64::consts::TAU;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use saintphonecheck::ring::Ring;
 use saintphonecheck::state::Shared;
 
 fn main() {
+    // the host rate the resampler has to deal with; 48 khz unless asked
+    let host_rate: u32 = std::env::var("SPC_RATE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v| [44100u32, 48000, 88200, 96000].contains(v))
+        .unwrap_or(48000);
     let shared = Shared::new();
-    shared.sample_rate.store(48000, Ordering::Relaxed);
+    shared.sample_rate.store(host_rate, Ordering::Relaxed);
     let (producer, consumer) = Ring::new(1 << 19);
     let _stream = saintphonecheck::stream::spawn(shared.clone(), consumer);
 
@@ -55,12 +62,14 @@ fn main() {
     }
     println!("ctrl+c to stop");
 
-    // 2 ms of audio per tick at 48 khz: real time, like a host does
-    let block = 96usize;
+    // 2 ms of host audio per tick: real time, like a host does
+    let block = (host_rate / 500).max(16) as usize;
+    println!("host rate: {host_rate} hz, {block} frames per 2 ms tick");
     let mut left = vec![0f32; block];
     let mut right = vec![0f32; block];
     let mut phase = 0.0f64;
     let mut written = 0u64;
+    let mut ticked = 0u64;
     let mut cursor = 0usize;
     let mut was_listening = false;
     let mut printed = 0usize;
@@ -115,7 +124,15 @@ fn main() {
             return;
         }
 
-        std::thread::sleep(Duration::from_millis(2));
+        // pace against a fixed clock, not a fixed sleep: a 2 ms sleep that
+        // really takes 2.1 ms feeds 5 % too little audio and every buffer in
+        // the chain drains, which looks exactly like a stutter
+        ticked += 1;
+        let due = started + Duration::from_micros(ticked * 2000);
+        let now = Instant::now();
+        if due > now {
+            std::thread::sleep(due - now);
+        }
     }
 }
 
