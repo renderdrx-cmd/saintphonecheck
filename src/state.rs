@@ -1,0 +1,93 @@
+//! What the audio thread, the streaming thread, the http server and the editor
+//! share. No locks on the audio thread: it only writes into the ring.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+/// The one port the plugin owns. A second instance cannot have it.
+pub const PORT: u16 = 8765;
+
+/// One phone page that is polling for messages.
+pub struct PhoneLink {
+    pub id: String,
+    queue: Mutex<VecDeque<String>>,
+    cv: Condvar,
+}
+
+impl PhoneLink {
+    pub fn new(id: String) -> Arc<Self> {
+        Arc::new(Self {
+            id,
+            queue: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+        })
+    }
+
+    pub fn push(&self, msg: String) {
+        {
+            let mut q = self.queue.lock().unwrap();
+            q.push_back(msg);
+            if q.len() > 64 {
+                q.pop_front();
+            }
+        }
+        self.cv.notify_all();
+    }
+
+    /// Wait at most `wait` for one or more messages, then take all of them.
+    pub fn take(&self, wait: Duration) -> Vec<String> {
+        let queue = self.queue.lock().unwrap();
+        let mut queue = if queue.is_empty() {
+            match self.cv.wait_timeout(queue, wait) {
+                Ok((guard, _)) => guard,
+                Err(poisoned) => poisoned.into_inner().0,
+            }
+        } else {
+            queue
+        };
+        queue.drain(..).collect()
+    }
+}
+
+/// A message from the http server to the streaming thread.
+pub enum Signal {
+    Joined(Arc<PhoneLink>),
+    Message(serde_json::Value),
+    Left,
+}
+
+pub struct Shared {
+    /// a phone is connected and audio is flowing
+    pub listening: AtomicBool,
+    /// another instance already has the port
+    pub port_busy: AtomicBool,
+    /// opus packets handed to webrtc
+    pub packets: AtomicU64,
+    /// the address to type on the phone
+    pub address: Mutex<String>,
+    /// the phone page that polls right now
+    pub connected: Mutex<Option<Arc<PhoneLink>>>,
+    pub stop: AtomicBool,
+    /// the sample rate of the host
+    pub sample_rate: AtomicU32,
+}
+
+impl Shared {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            listening: AtomicBool::new(false),
+            port_busy: AtomicBool::new(false),
+            packets: AtomicU64::new(0),
+            address: Mutex::new(String::new()),
+            connected: Mutex::new(None),
+            stop: AtomicBool::new(false),
+            sample_rate: AtomicU32::new(48000),
+        })
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+}
