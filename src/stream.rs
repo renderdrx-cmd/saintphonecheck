@@ -6,24 +6,26 @@
 //! local candidates only: no STUN, no TURN, nothing outside the LAN.
 
 use std::net::TcpListener;
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use bytes::Bytes;
+use async_trait::async_trait;
+use bytes::{Bytes, BytesMut};
+use rtc::media_stream::MediaStreamTrack;
+use rtc::rtp_transceiver::rtp_sender::{
+    RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
+};
 use tokio::sync::mpsc::UnboundedReceiver;
-use webrtc::api::interceptor_registry::register_default_interceptors;
-use webrtc::api::media_engine::MediaEngine;
-use webrtc::api::APIBuilder;
-use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
-use webrtc::interceptor::registry::Registry;
-use webrtc::media::Sample;
-use webrtc::peer_connection::configuration::RTCConfiguration;
-use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
-use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
-use webrtc::peer_connection::RTCPeerConnection;
-use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
-use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
+use webrtc::data_channel::{DataChannel, DataChannelEvent};
+use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
+use webrtc::media_stream::track_local::TrackLocal;
+use webrtc::peer_connection::{
+    MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
+    RTCConfigurationBuilder, RTCIceConnectionState, RTCPeerConnectionIceEvent,
+    RTCPeerConnectionState, RTCSessionDescription,
+};
+use rtc::peer_connection::transport::RTCIceCandidateInit;
 
 use opus_pure::{Application, OpusEncoder, MAX_PACKET_BYTES};
 
@@ -34,6 +36,9 @@ use crate::state::{PhoneLink, Shared, Signal, PORT};
 /// Opus frame: 10 ms at 48 kHz. Small packets keep the jitter buffer small.
 const FRAME: usize = 480;
 const RATE: f64 = 48000.0;
+/// Payload type the media engine gives opus (see register_default_codecs).
+const OPUS_PT: u8 = 111;
+const SSRC: u32 = 0x5341_4e54; // "SANT"
 
 pub fn spawn(shared: Arc<Shared>, consumer: Consumer) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
@@ -88,7 +93,7 @@ fn lan_ip() -> String {
 }
 
 struct Peer {
-    pc: Arc<RTCPeerConnection>,
+    pc: Arc<dyn PeerConnection>,
     track: Arc<TrackLocalStaticSample>,
 }
 
@@ -123,8 +128,17 @@ async fn pump(shared: Arc<Shared>, mut rx: UnboundedReceiver<Signal>, consumer: 
                         }
                     }
                     Some(Signal::Message(msg)) => {
+                        match msg.get("type").and_then(|t| t.as_str()) {
+                            Some("answer") => {
+                                shared.report.resolve("answer");
+                            }
+                            Some("candidate") => {
+                                shared.report.resolve("candidate");
+                            }
+                            _ => {}
+                        }
                         if let Some(current) = peer.as_ref() {
-                            handle_message(current, &msg).await;
+                            handle_message(current, &msg, &shared).await;
                         }
                     }
                     Some(Signal::Left) => {
@@ -158,12 +172,21 @@ async fn pump(shared: Arc<Shared>, mut rx: UnboundedReceiver<Signal>, consumer: 
             frame.copy_from_slice(&pcm[..FRAME * 2]);
             pcm.drain(..FRAME * 2);
             if let Ok(written) = encoder.encode(&frame, FRAME, &mut packet) {
-                let sample = Sample {
+                let sample = rtc::media::Sample {
                     data: Bytes::copy_from_slice(&packet[..written]),
+                    timestamp: Instant::now(),
                     duration: Duration::from_millis(10),
-                    ..Default::default()
+                    packet_timestamp: 0,
+                    prev_dropped_packets: 0,
+                    prev_padding_packets: 0,
                 };
-                if current.track.write_sample(&sample).await.is_ok() {
+                if current
+                    .track
+                    .sample_writer(SSRC, OPUS_PT)
+                    .write_sample(&sample)
+                    .await
+                    .is_ok()
+                {
                     shared.packets.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -175,97 +198,139 @@ async fn pump(shared: Arc<Shared>, mut rx: UnboundedReceiver<Signal>, consumer: 
     }
 }
 
+/// The events webrtc hands us. The candidate buffer is shared with the
+/// signalling above so no candidate can overtake the offer.
+struct Handler {
+    link: Arc<PhoneLink>,
+    held: Arc<Mutex<Vec<String>>>,
+    offer_sent: Arc<AtomicBool>,
+    shared: Arc<Shared>,
+}
+
+#[async_trait]
+impl PeerConnectionEventHandler for Handler {
+    async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
+        let Ok(init) = event.candidate.to_json() else {
+            return;
+        };
+        let msg = serde_json::json!({
+            "type": "candidate",
+            "c": {
+                "candidate": init.candidate,
+                "sdpMid": init.sdp_mid,
+                "sdpMLineIndex": init.sdp_mline_index
+            }
+        })
+        .to_string();
+        self.shared.report.set("candidate", "sending");
+        if self.offer_sent.load(Ordering::SeqCst) {
+            self.link.push(msg);
+        } else {
+            self.held.lock().unwrap().push(msg);
+        }
+    }
+
+    async fn on_ice_connection_state_change(&self, state: RTCIceConnectionState) {
+        eprintln!("saintphonecheck: ice {state:?}");
+        self.shared.report.set("ice", format!("{state:?}"));
+    }
+
+    async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        eprintln!("saintphonecheck: peer state {state:?}");
+        self.shared.report.set("peer", format!("{state:?}"));
+        let live = matches!(state, RTCPeerConnectionState::Connected);
+        self.shared.listening.store(live, Ordering::SeqCst);
+    }
+}
+
 async fn build(
     shared: Arc<Shared>,
     link: Arc<PhoneLink>,
 ) -> Result<Peer, Box<dyn std::error::Error + Send + Sync>> {
     let mut media = MediaEngine::default();
     media.register_default_codecs()?;
-    let registry = Registry::new();
-    let registry = register_default_interceptors(registry, &mut media)?;
-    let api = APIBuilder::new()
+
+    // local candidates only: no STUN, no TURN
+    let config = RTCConfigurationBuilder::default().build();
+
+    let held: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let offer_sent = Arc::new(AtomicBool::new(false));
+    let handler = Arc::new(Handler {
+        link: link.clone(),
+        held: held.clone(),
+        offer_sent: offer_sent.clone(),
+        shared: shared.clone(),
+    });
+
+    let built = PeerConnectionBuilder::new()
+        .with_configuration(config)
         .with_media_engine(media)
-        .with_interceptor_registry(registry)
-        .build();
+        .with_handler(handler)
+        .with_udp_addrs(vec!["0.0.0.0:0"])
+        .build()
+        .await?;
+    let pc: Arc<dyn PeerConnection> = Arc::new(built);
 
-    let config = RTCConfiguration {
-        ice_servers: Vec::new(), // local candidates only: no STUN, no TURN
-        ..Default::default()
-    };
-    let pc = Arc::new(api.new_peer_connection(config).await?);
+    shared.report.set("peer", "built");
+    shared.report.resolve("offer");
 
-    let opus = RTCRtpCodecCapability {
-        mime_type: "audio/opus".to_owned(),
-        clock_rate: 48000,
-        channels: 2,
-        sdp_fmtp_line: "minptime=10;useinbandfec=0;stereo=1".to_owned(),
-        rtcp_feedback: vec![],
-    };
     let track = Arc::new(TrackLocalStaticSample::new(
-        opus,
-        "audio".to_string(),
-        "saintphonecheck".to_string(),
-    ));
-    pc.add_track(track.clone()).await?;
+        Instant::now(),
+        MediaStreamTrack::new(
+            "saintphonecheck".to_owned(),
+            "audio".to_owned(),
+            "saintphonecheck".to_owned(),
+            RtpCodecKind::Audio,
+            vec![RTCRtpEncodingParameters {
+                rtp_coding_parameters: RTCRtpCodingParameters {
+                    ssrc: Some(SSRC),
+                    ..Default::default()
+                },
+                codec: RTCRtpCodec {
+                    mime_type: "audio/opus".to_owned(),
+                    clock_rate: 48000,
+                    channels: 2,
+                    sdp_fmtp_line: "minptime=10;useinbandfec=0;stereo=1".to_owned(),
+                    rtcp_feedback: vec![],
+                },
+                active: true,
+                ..Default::default()
+            }],
+        ),
+    )?);
+
+    let sendable: Arc<dyn TrackLocal> = track.clone();
+    pc.add_track(sendable).await?;
+    shared.report.resolve("track");
 
     // the page pings on this channel; echo it back so the page can measure the
     // round trip. It is the only thing that crosses the data channel.
-    let channel = pc.create_data_channel("ping", None).await?;
+    let channel: Arc<dyn DataChannel> = pc.create_data_channel("ping", None).await?;
     let echo = channel.clone();
-    channel.on_message(Box::new(move |msg| {
-        let channel = echo.clone();
-        Box::pin(async move {
-            let _ = channel.send(&msg.data).await;
-        })
-    }));
-
-    // our ice candidates, as the page expects them. The page drops candidates
-    // that arrive before the offer, so hold them back until the offer is out.
-    let pending: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let offer_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let candidates = link.clone();
-    let held = pending.clone();
-    let sent = offer_sent.clone();
-    pc.on_ice_candidate(Box::new(move |candidate| {
-        let link = candidates.clone();
-        let held = held.clone();
-        let sent = sent.clone();
-        Box::pin(async move {
-            if let Some(candidate) = candidate {
-                if let Ok(init) = candidate.to_json() {
-                    let msg = serde_json::json!({
-                        "type": "candidate",
-                        "c": {
-                            "candidate": init.candidate,
-                            "sdpMid": init.sdp_mid,
-                            "sdpMLineIndex": init.sdp_mline_index
+    let report = shared.clone();
+    tokio::spawn(async move {
+        while let Some(event) = echo.poll().await {
+            match event {
+                DataChannelEvent::OnOpen => report.report.resolve("channel"),
+                DataChannelEvent::OnMessage(message) => {
+                    // the page pings with a json string and parses the reply as
+                    // text, so the echo must stay text and not become binary
+                    match std::str::from_utf8(&message.data) {
+                        Ok(text) => {
+                            if let Err(err) = echo.send_text(text).await {
+                                report.report.set("echo", format!("{err}"));
+                            }
                         }
-                    })
-                    .to_string();
-                    if sent.load(Ordering::SeqCst) {
-                        link.push(msg);
-                    } else {
-                        held.lock().unwrap().push(msg);
+                        Err(_) => {
+                            let data = BytesMut::from(&message.data[..]);
+                            let _ = echo.send(data).await;
+                        }
                     }
                 }
+                _ => {}
             }
-        })
-    }));
-
-    pc.on_ice_connection_state_change(Box::new(move |state| {
-        eprintln!("saintphonecheck: ice {state:?}");
-        Box::pin(async {})
-    }));
-
-    let status = shared.clone();
-    pc.on_peer_connection_state_change(Box::new(move |state: RTCPeerConnectionState| {
-        let shared = status.clone();
-        Box::pin(async move {
-            eprintln!("saintphonecheck: peer state {state:?}");
-            let live = matches!(state, RTCPeerConnectionState::Connected);
-            shared.listening.store(live, Ordering::SeqCst);
-        })
-    }));
+        }
+    });
 
     let offer = pc.create_offer(None).await?;
     pc.set_local_description(offer).await?;
@@ -277,6 +342,7 @@ async fn build(
             "saintphonecheck: offer {} bytes, {inline} inline candidates",
             local.sdp.len()
         );
+        shared.report.set("offer", format!("{} bytes", local.sdp.len()));
         link.push(
             serde_json::json!({
                 "type": "offer",
@@ -284,16 +350,17 @@ async fn build(
             })
             .to_string(),
         );
+        shared.report.resolve("offer-sent");
     }
     offer_sent.store(true, Ordering::SeqCst);
-    for msg in pending.lock().unwrap().drain(..) {
+    for msg in held.lock().unwrap().drain(..) {
         link.push(msg);
     }
 
     Ok(Peer { pc, track })
 }
 
-async fn handle_message(peer: &Peer, msg: &serde_json::Value) {
+async fn handle_message(peer: &Peer, msg: &serde_json::Value, shared: &Arc<Shared>) {
     match msg.get("type").and_then(|t| t.as_str()) {
         Some("answer") => {
             if let Some(sdp) = msg
@@ -303,10 +370,19 @@ async fn handle_message(peer: &Peer, msg: &serde_json::Value) {
             {
                 match RTCSessionDescription::answer(sdp.to_string()) {
                     Ok(answer) => match peer.pc.set_remote_description(answer).await {
-                        Ok(()) => eprintln!("saintphonecheck: answer accepted"),
-                        Err(err) => eprintln!("saintphonecheck: bad answer: {err}"),
+                        Ok(()) => {
+                            eprintln!("saintphonecheck: answer accepted");
+                            shared.report.resolve("answer");
+                        }
+                        Err(err) => {
+                            eprintln!("saintphonecheck: bad answer: {err}");
+                            shared.report.set("answer", format!("rejected: {err}"));
+                        }
                     },
-                    Err(err) => eprintln!("saintphonecheck: unreadable answer: {err}"),
+                    Err(err) => {
+                        eprintln!("saintphonecheck: unreadable answer: {err}");
+                        shared.report.set("answer", format!("unreadable: {err}"));
+                    }
                 }
             }
         }
@@ -324,6 +400,7 @@ async fn handle_message(peer: &Peer, msg: &serde_json::Value) {
                         .and_then(|v| v.as_u64())
                         .map(|v| v as u16),
                     username_fragment: None,
+                    url: None,
                 };
                 if !init.candidate.is_empty() {
                     if let Err(err) = peer.pc.add_ice_candidate(init).await {

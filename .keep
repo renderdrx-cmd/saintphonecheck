@@ -1,0 +1,2 @@
+#!/usr/bin/env node
+// stub for the browser harness: not used on the rust side
