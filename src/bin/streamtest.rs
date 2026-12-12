@@ -45,9 +45,17 @@ fn main() {
     let mut phase = 0.0f64;
     let mut written = 0u64;
     let mut was_listening = false;
+    let mut printed = 0usize;
     let started = std::time::Instant::now();
 
     loop {
+        // print each handshake stage once, so a stall names its place
+        let stages = shared.report.lines();
+        while printed < stages.len() {
+            println!("{:>6.1}s  {}", started.elapsed().as_secs_f32(), stages[printed]);
+            printed += 1;
+        }
+
         // 440 Hz, left and right a little different so stereo is audible
         for i in 0..block {
             let pulse = 0.55 + 0.45 * (written as f64 * TAU * 0.7 / 48000.0).sin();
@@ -76,6 +84,6 @@ fn main() {
             return;
         }
 
-        std::thread::sleep(Duration::from_micros(block as u64 * 1_000_000 / 48000));
+        std::thread::sleep(Duration::from_millis(2));
     }
 }

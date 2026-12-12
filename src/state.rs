@@ -51,6 +51,39 @@ impl PhoneLink {
     }
 }
 
+/// How far the handshake got. Each stage keeps its last state, in order, so a
+/// failed connection says where it stopped. Read by the headless test only.
+#[derive(Default)]
+pub struct Report {
+    stages: Mutex<Vec<(String, String)>>,
+}
+
+impl Report {
+    pub fn set(&self, name: &str, text: impl Into<String>) {
+        let text = text.into();
+        let mut stages = self.stages.lock().unwrap();
+        if let Some(entry) = stages.iter_mut().find(|(n, _)| n == name) {
+            entry.1 = text;
+        } else {
+            stages.push((name.to_string(), text));
+        }
+    }
+
+    pub fn resolve(&self, name: &str) {
+        self.set(name, "ok");
+    }
+
+    /// The stages as `name: text` lines, in the order they first appeared.
+    pub fn lines(&self) -> Vec<String> {
+        self.stages
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, text)| format!("{name}: {text}"))
+            .collect()
+    }
+}
+
 /// A message from the http server to the streaming thread.
 pub enum Signal {
     Joined(Arc<PhoneLink>),
@@ -72,6 +105,8 @@ pub struct Shared {
     pub stop: AtomicBool,
     /// the sample rate of the host
     pub sample_rate: AtomicU32,
+    /// how far the last handshake got
+    pub report: Report,
 }
 
 impl Shared {
@@ -84,6 +119,7 @@ impl Shared {
             connected: Mutex::new(None),
             stop: AtomicBool::new(false),
             sample_rate: AtomicU32::new(48000),
+            report: Report::default(),
         })
     }
 

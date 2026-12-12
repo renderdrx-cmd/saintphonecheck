@@ -23,7 +23,9 @@ plugin = ["dep:nih_plug", "dep:nih_plug_egui", "dep:qrcode"]
 [dependencies]
 nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683", optional = true }
 nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683", optional = true }
-webrtc = "0.11"
+webrtc = "0.21"
+rtc = "0.21"
+async-trait = "0.1"
 tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
 opus-pure = "0.2"
 qrcode = { version = "0.14", default-features = false, optional = true }
