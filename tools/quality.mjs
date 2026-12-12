@@ -5,6 +5,8 @@
 //   node tools/quality.mjs            (needs playwright + chromium)
 //
 // BASE defaults to http://127.0.0.1:8765. PATH=opus forces the opus path.
+// STALL=120 blocks the page's main thread for 120 ms every second, which is
+// what a phone on wifi does to its network reader.
 
 import { chromium } from 'playwright';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -61,7 +63,26 @@ if (!started) {
 const before = await phone.evaluate(() => window.__mix());
 const t0 = Date.now();
 await phone.evaluate(() => window.__recordStart());
+
+// STALL=120 blocks the page's main thread for 120 ms every second, which is
+// what a phone on wifi does to the network reader. the audio clock must not
+// notice it.
+const stall = Number(process.env.STALL || 0);
+if (stall > 0) {
+  const every = Number(process.env.STALL_EVERY || 1000);
+  await phone.evaluate(
+    ([ms, gap]) => {
+      window.__stallTimer = setInterval(() => {
+        const t = performance.now();
+        while (performance.now() - t < ms) { /* block the main thread */ }
+      }, gap);
+    },
+    [stall, every],
+  );
+}
+
 await phone.waitForTimeout(SECONDS * 1000);
+if (stall > 0) await phone.evaluate(() => clearInterval(window.__stallTimer));
 const rec = await phone.evaluate(() => window.__recordStop(48000));
 const seconds = (Date.now() - t0) / 1000;
 const after = await phone.evaluate(() => window.__mix());
@@ -97,6 +118,10 @@ const report = {
   audioDelay: after.lat && after.lat.audio,
   rtt: after.lat && after.lat.rtt,
   pcm: after.pcm,
+  stutter: after.pcm ? after.pcm.stutters : null,
+  overruns: after.pcm ? after.pcm.overruns : null,
+  bufferMs: after.pcm ? after.pcm.targetMs : null,
+  stallMs: stall,
   codec: dbg && dbg.codec,
   conn: after.conn,
   log,

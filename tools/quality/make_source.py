@@ -4,10 +4,14 @@
 2.5 s log sweep 100 Hz -> 10 kHz, then 3.5 s of a music-like phrase (chords,
 bass, hats). Deterministic, 48 kHz, stereo, 16 bit. Not a commercial
 recording: it is synthesised so the source is known exactly.
+
+SPC_SECONDS=60 repeats the 6 s pattern into source-60s.wav, for the long gap
+runs. SPC_DIR writes the file somewhere else.
 """
 
 import math
 import os
+import struct
 import wave
 
 import numpy as np
@@ -64,10 +68,19 @@ def music(n):
 
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
-    out_dir = os.path.join(here, "..", "..", "docs", "quality")
+    out_dir = os.environ.get("SPC_DIR") or os.path.join(here, "..", "..", "docs", "quality")
     os.makedirs(out_dir, exist_ok=True)
 
     mono = np.concatenate([sweep(int(SWEEP * RATE)), music(int(MUSIC * RATE))])
+
+    # SPC_SECONDS repeats the 6 s pattern: the long gap runs need 60 s
+    want = float(os.environ.get("SPC_SECONDS", "0") or 0)
+    name = "source.wav"
+    if want > TOTAL:
+        times = int(math.ceil(want / TOTAL))
+        mono = np.tile(mono, times)[: int(want * RATE)]
+        name = f"source-{int(round(want))}s.wav"
+
     left = mono
     right = np.roll(mono, 0) * 0.97  # almost the same, a little wider
 
@@ -76,14 +89,14 @@ def main():
     data = np.stack([left * scale, right * scale], axis=1)
     pcm = np.clip(data * 32767.0, -32768, 32767).astype("<i2")
 
-    path = os.path.join(out_dir, "source.wav")
+    path = os.path.join(out_dir, name)
     with wave.open(path, "wb") as w:
         w.setnchannels(2)
         w.setsampwidth(2)
         w.setframerate(RATE)
         w.writeframes(pcm.tobytes())
 
-    print(f"{path}  {TOTAL:.1f} s  {RATE} hz  stereo  {os.path.getsize(path)} bytes")
+    print(f"{path}  {len(pcm) / RATE:.1f} s  {RATE} hz  stereo  {os.path.getsize(path)} bytes")
 
 
 if __name__ == "__main__":
