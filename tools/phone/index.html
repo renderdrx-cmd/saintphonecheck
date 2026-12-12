@@ -82,19 +82,14 @@
     border-color:var(--mid);
     outline:none;
   }
-  #latency{
-    margin:14px 0 0;
+  #latency,#stutter,#path{
+    margin:6px 0 0;
     color:var(--dim);
     font-size:10px;
     letter-spacing:.05em;
     font-variant-numeric:tabular-nums;
   }
-  #path{
-    margin:6px 0 0;
-    color:var(--dim);
-    font-size:10px;
-    letter-spacing:.05em;
-  }
+  #latency{margin-top:14px}
   footer{
     position:fixed;
     left:0;
@@ -119,6 +114,7 @@
   <div id="level"><i id="fill"></i></div>
   <button id="tap" type="button" hidden>tap to start</button>
   <p id="latency" hidden>latency: —</p>
+  <p id="stutter" hidden>stutter: 0</p>
   <p id="path" hidden>—</p>
 </main>
 <footer>
@@ -130,6 +126,7 @@
 
   var mainEl = document.getElementById('main');
   var latEl = document.getElementById('latency');
+  var stutterEl = document.getElementById('stutter');
   var tapEl = document.getElementById('tap');
   var fillEl = document.getElementById('fill');
   var pathEl = document.getElementById('path');
@@ -137,19 +134,19 @@
   var sid = null;
   var pc = null;
   var dc = null;
-  var ac = null;          // the output context: plays both paths
-  var master = null;      // everything that reaches the speakers goes through this
+  var ac = null;           // the output context: plays both paths
+  var master = null;       // everything that reaches the speakers goes through this
   var analyser = null;
-  var recNode = null;     // ScriptProcessorNode used only for the record hook
-  var recording = null;   // [[L...],[R...]] recorded from the output graph
+  var recNode = null;      // ScriptProcessorNode used only for the record hook
+  var recording = null;    // [[L...],[R...]] recorded from the output graph
   var rawRecording = null; // [[L...],[R...]] exactly the frames the page received
-  var srcNode = null;     // opus path: the received track
-  var pcmNode = null;     // lossless path: the raw pcm player
-  var pcm = null;         // pcm queue state
-  var path = 'lossless';  // from the plug-in setting, or ?path=opus
+  var srcNode = null;      // opus path: the received track
+  var pcmNode = null;      // lossless path: the raw pcm player
+  var pcm = null;          // jitter buffer and its counters
+  var path = 'lossless';   // from the plug-in setting, or ?path=opus
   var audioEl = null;
   var playing = false;
-  var blocked = false;    // the browser wants a gesture before audio starts
+  var blocked = false;     // the browser wants a gesture before audio starts
   var rtts = [];
   var pings = 0;
   var lastPingAt = 0;
@@ -158,6 +155,7 @@
   var pending = [];
   var gotM = [];
   var shown = null;
+  var shownStutter = null;
   var last = { audio: null, rtt: null };
 
   // ---- helpers ------------------------------------------------------------
@@ -238,7 +236,7 @@
     var p = ac.resume();
     return (p && p.then ? p : Promise.resolve()).then(function () {
       blocked = ac.state !== 'running';
-      playing = !blocked && (path === 'lossless' ? !!(pcm && pcm.frames > 0) : !!srcNode);
+      playing = !blocked && (path === 'lossless' ? !!(pcm && pcm.running) : !!srcNode);
       render();
       if (playing) measure();
       return playing;
@@ -250,29 +248,92 @@
   }
 
   // ---- lossless path: raw f32 pcm over one plain http body ----------------
-  // 48 khz stereo, little endian, no header. a small queue in front of the
-  // audio clock; it trims only if it falls far behind, and counts that.
+  // 48 khz stereo, little endian, no header. a jitter buffer sits between the
+  // network and the audio clock. it starts at 150 ms, grows when the queue gets
+  // thin, shrinks slowly when it does not, and the player never stops: a thin
+  // queue repeats the last block and fades it out, and the clock keeps running.
 
-  var TARGET_MS = 60;
+  function makeQueue() {
+    var size = 1;
+    while (size < 48000 * 6) size <<= 1; // six seconds of room, allocated once
+    return {
+      left: new Float32Array(size),
+      right: new Float32Array(size),
+      mask: size - 1,
+      head: 0,
+      frames: 0,
+      target: 7200,     // 150 ms at 48 khz
+      floor: 5760,      // 120 ms
+      ceil: 19200,      // 400 ms
+      lastL: new Float32Array(1024),
+      lastR: new Float32Array(1024),
+      fade: 0,
+      starved: false,
+      running: false,   // the clock has started taking frames out
+      sinceShrink: 0,
+      stutters: 0,      // times the queue went empty while playing
+      overruns: 0,      // times the network outran the buffer
+      bytes: 0,
+      errors: 0,
+      connected: false,
+      startErrors: 0
+    };
+  }
 
   function pcmPlayer() {
     pcmNode = ac.createScriptProcessor(1024, 0, 2);
+    // nothing here allocates, waits or reads a timer: it is driven by the clock
     pcmNode.onaudioprocess = function (e) {
       var left = e.outputBuffer.getChannelData(0);
       var right = e.outputBuffer.getChannelData(1);
       var n = left.length;
-      if (!pcm || pcm.frames < n) {
-        // nothing to play yet: silence, and say so
-        for (var z = 0; z < n; z++) { left[z] = 0; right[z] = 0; }
-        if (pcm && pcm.frames === 0) pcm.underruns++;
+
+      // before the buffer holds a full jitter target, play nothing and take
+      // nothing: the network fills the queue, the clock stays quiet
+      if (!pcm.running) {
+        if (pcm.frames >= pcm.target) pcm.running = true;
         return;
       }
-      for (var i = 0; i < n; i++) {
-        left[i] = pcm.left[pcm.head];
-        right[i] = pcm.right[pcm.head];
-        pcm.head = (pcm.head + 1) & pcm.mask;
+
+      if (pcm.frames >= n) {
+        for (var i = 0; i < n; i++) {
+          var at = pcm.head;
+          left[i] = pcm.left[at];
+          right[i] = pcm.right[at];
+          pcm.head = (at + 1) & pcm.mask;
+        }
+        pcm.frames -= n;
+        pcm.lastL.set(n <= 1024 ? left : left.subarray(0, 1024));
+        pcm.lastR.set(n <= 1024 ? right : right.subarray(0, 1024));
+        pcm.starved = false;
+        pcm.fade = 0;
+
+        // keep at least half the target in hand, and grow the target if not
+        if (pcm.frames < pcm.target >> 1) {
+          pcm.target = Math.min(pcm.ceil, pcm.target + 480);
+          pcm.sinceShrink = 0;
+        } else {
+          pcm.sinceShrink += n;
+          if (pcm.sinceShrink >= 14400 && pcm.frames > pcm.target + 2400) {
+            pcm.target = Math.max(pcm.floor, pcm.target - 240);
+            pcm.sinceShrink = 0;
+          }
+        }
+        return;
       }
-      pcm.frames -= n;
+
+      // starved: keep the clock going with the last block, faded out
+      if (!pcm.starved) {
+        pcm.starved = true;
+        pcm.fade = n;
+        if (playing) pcm.stutters++;
+      }
+      for (var j = 0; j < n; j++) {
+        var g = pcm.fade > 0 ? pcm.fade / n : 0;
+        if (pcm.fade > 0) pcm.fade--;
+        left[j] = pcm.lastL[j] * g;
+        right[j] = pcm.lastR[j] * g;
+      }
     };
     pcmNode.connect(master);
   }
@@ -314,6 +375,7 @@
       pcm.errors++;
     }
     pcm.connected = false;
+    pcm.running = false;
     playing = false;
     render();
   }
@@ -321,11 +383,13 @@
   function pushPcm(bytes) {
     var frames = bytes.length >> 3;
     var view = new DataView(bytes.buffer, bytes.byteOffset, frames << 3);
-    // keep at most two seconds; drop the oldest half if the queue runs away
+    // the ring is six seconds: if it ever fills, drop the oldest audio, never
+    // the newest, and count it. playback does not stop for this.
     if (pcm.frames + frames > pcm.left.length - 1) {
-      pcm.trims++;
-      pcm.head = (pcm.head + Math.floor(pcm.frames / 2)) & pcm.mask;
-      pcm.frames -= Math.floor(pcm.frames / 2);
+      var drop = pcm.frames + frames - (pcm.left.length - 1);
+      pcm.overruns++;
+      pcm.head = (pcm.head + drop) & pcm.mask;
+      pcm.frames -= drop;
       frames = Math.min(frames, pcm.left.length - 1 - pcm.frames);
     }
     for (var i = 0; i < frames; i++) {
@@ -337,31 +401,6 @@
       if (rawRecording) { rawRecording[0].push(l); rawRecording[1].push(r); }
     }
     pcm.frames += frames;
-    if (!playing && pcm.frames > 0 && canStart()) {
-      playing = true;
-      blocked = false;
-      render();
-      measure();
-    }
-  }
-
-  function makeQueue() {
-    var size = 1;
-    var want = 96000 * 2; // two seconds at most
-    while (size < want) size <<= 1;
-    return {
-      left: new Float32Array(size),
-      right: new Float32Array(size),
-      mask: size - 1,
-      head: 0,
-      frames: 0,
-      bytes: 0,
-      underruns: 0,
-      trims: 0,
-      errors: 0,
-      connected: false,
-      startErrors: 0
-    };
   }
 
   // ---- opus path: the received webrtc track -------------------------------
@@ -402,6 +441,7 @@
       pcm.lastError = reason;
       label();
       if (pcmNode) { try { pcmNode.disconnect(); } catch (e) {} pcmNode = null; }
+      join();
     }
   }
 
@@ -420,7 +460,7 @@
     return Math.sqrt(sum / levelBuf.length);
   }
 
-  // ---- latency ------------------------------------------------------------
+  // ---- latency and stutters -----------------------------------------------
 
   function outputDelay() {
     if (!ac || typeof ac.getOutputTimestamp !== 'function') return 0;
@@ -440,6 +480,12 @@
   }
 
   function measure() {
+    // the player starts on its own clock; pick that up here, not in the callback
+    if (path === 'lossless' && pcm && pcm.running && !playing) {
+      playing = true;
+      blocked = false;
+      render();
+    }
     var rtt = rtts.length ? Math.round(Math.min.apply(null, rtts)) : null;
     var out = outputDelay();
     var jb = 0;
@@ -449,7 +495,6 @@
     if (playing) {
       var rms = level();
       fillEl.style.width = Math.min(100, Math.round(Math.sqrt(rms) * 180)) + '%';
-      if (!meter) meter = setInterval(tick, 700);
     } else {
       fillEl.style.width = '0%';
     }
@@ -457,10 +502,11 @@
     if (path === 'lossless') {
       var queued = pcm ? Math.round((pcm.frames / 48000) * 1000) : 0;
       draw(rtt, queued ? Math.round(out + queued) : null);
+      drawStutter();
       return;
     }
 
-    if (!pc) { draw(rtt, null); return; }
+    if (!pc) { draw(rtt, null); drawStutter(); return; }
 
     pc.getStats().then(function (report) {
       report.forEach(function (r) {
@@ -472,6 +518,7 @@
       });
       var audio = Math.round(out + jb + dec + (rtt ? rtt / 2 : 0));
       draw(rtt, audio);
+      drawStutter();
       if (bytes > lastBytes && bytes > 0) {
         if (!playing && canStart()) { playing = true; blocked = false; render(); }
         else if (!playing) { blocked = true; render(); }
@@ -487,6 +534,17 @@
     shown = text;
     latEl.hidden = false;
     latEl.textContent = text;
+  }
+
+  // one small line, so a dropout at the other end of the room has a number
+  function drawStutter() {
+    var count = pcm ? pcm.stutters + pcm.overruns : 0;
+    var buf = pcm ? Math.round((pcm.target / 48000) * 1000) : 0;
+    var text = 'stutter: ' + count + ' · buffer: ' + buf + ' ms';
+    if (text === shownStutter) return;
+    shownStutter = text;
+    stutterEl.hidden = false;
+    stutterEl.textContent = text;
   }
 
   function label() {
@@ -637,6 +695,8 @@
     blocked = !!(ac && ac.state !== 'running');
     render();
 
+    if (!meter) meter = setInterval(tick, 700);
+
     if (path === 'lossless') startLossless();
     else join();
   }
@@ -654,6 +714,7 @@
     await resume();
     if (!playing) {
       if (path === 'lossless' && !pcm.connected) startLossless();
+      else if (path === 'opus') join();
     }
   });
 
@@ -681,9 +742,10 @@
         connected: pcm.connected,
         queuedFrames: pcm.frames,
         queuedMs: Math.round((pcm.frames / 48000) * 1000),
+        targetMs: Math.round((pcm.target / 48000) * 1000),
+        stutters: pcm.stutters,
+        overruns: pcm.overruns,
         bytes: pcm.bytes,
-        underruns: pcm.underruns,
-        trims: pcm.trims,
         errors: pcm.errors,
         startErrors: pcm.startErrors,
         lastError: pcm.lastError
