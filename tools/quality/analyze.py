@@ -4,9 +4,10 @@
 usage: analyze.py source.wav received.wav [--kbps 300] [--out docs/quality] [--label text]
 
 Everything here is computed from the two files: the alignment is a real cross
-correlation per segment (the capture can drift or lose a block), the SNR is a
-real null test after that alignment, and the pictures are drawn from the
-aligned material.
+correlation (the capture can drift or lose a block), the SNR is a real null
+test after that alignment, and the pictures are drawn from the aligned
+material. Gaps are runs of exact digital silence: the source has none, so any
+such run is audio that never arrived.
 """
 
 import argparse
@@ -70,6 +71,19 @@ def best_fit(src_seg, rec, around, search):
     return (float(corr[k]) / energy, lo + k)
 
 
+def count_gaps(rec, min_run=256):
+    """Runs of exact digital silence: a dropout the page could not cover.
+
+    The source has no 256-sample run of zeros, so any such run is a gap.
+    """
+    silent = np.all(rec == 0.0, axis=1)
+    pad = np.concatenate(([False], silent, [False]))
+    starts = np.flatnonzero(~pad[:-1] & pad[1:])
+    ends = np.flatnonzero(pad[:-1] & ~pad[1:])
+    runs = ends - starts
+    return int((runs >= min_run).sum()), [int(s) for s in starts[runs >= min_run][:50]]
+
+
 def snr_of(src, rec, start):
     n = min(len(rec) - start, len(src))
     if n <= 0:
@@ -91,13 +105,18 @@ def main():
     ap.add_argument("--out", default="docs/quality")
     ap.add_argument("--label", default="lossless pcm")
     ap.add_argument("--segment", type=int, default=12000, help="samples per compared block")
+    ap.add_argument("--numbers", default="numbers.json", help="file name for the json result")
+    ap.add_argument("--no-pictures", action="store_true", help="skip the spectrogram and spectrum")
+    ap.add_argument("--dpi", type=int, default=110, help="resolution of the pictures")
     args = ap.parse_args()
 
     os.makedirs(args.out, exist_ok=True)
     src, src_rate = read_wav(args.source)
     rec, rec_rate = read_wav(args.received)
 
-    # the engine loops the source, so the reference wraps with it
+    # the engine loops the source, so the reference wraps with it. the page is
+    # expected to hand over the exact frames: compare at the coarse lag first,
+    # and only search when a block does not match (that is a real dropout).
     lag = coarse_lag(src, rec)
     loop = len(src)
     src2 = np.vstack([src, src])
@@ -105,14 +124,25 @@ def main():
     aligned_src = []
     aligned_rec = []
     rows = []
+    lost = 0
 
-    while at + args.segment <= len(rec) and at + args.segment <= lag + loop - args.segment:
+    while at + args.segment <= len(rec):
         s = (at - lag) % loop
         seg = src2[s : s + args.segment]
-        fit = best_fit(seg[:, 0], rec, at, 48000 if not rows else 4096)
-        if fit is None:
-            break
-        gain, start = fit
+        direct = float(np.max(np.abs(rec[at : at + args.segment] - seg)))
+        start = at
+        if direct > 2.0:
+            # lost or repeated frames: look for the signal again nearby
+            fit = best_fit(seg[:, 0], rec, at, 48000 if not rows else 4096)
+            if fit is None:
+                lost += 1
+                at += args.segment
+                continue
+            _gain, start = fit
+            if abs(start - at) > args.segment // 2:
+                lost += 1
+                at += args.segment
+                continue
         got = snr_of(seg, rec, start)
         if got is None:
             break
@@ -132,7 +162,12 @@ def main():
     src_cat = np.concatenate(aligned_src)
     rec_cat = np.concatenate(aligned_rec)
 
+    gaps, gap_at = count_gaps(rec)
+    seconds = len(rec) / rec_rate
+
     # spectrogram and spectrum of the aligned material
+    if args.no_pictures:
+        fig = None
     fig, axes = plt.subplots(2, 1, figsize=(9, 6), sharex=True)
     for ax, data, title in ((axes[0], src_cat[:, 0], "source"), (axes[1], rec_cat[:, 0], "received")):
         ax.specgram(data, NFFT=1024, Fs=src_rate, noverlap=768, cmap="magma", vmin=-140, vmax=-20)
@@ -140,7 +175,8 @@ def main():
         ax.set_ylabel("hz")
     axes[1].set_xlabel("s")
     fig.tight_layout()
-    fig.savefig(os.path.join(args.out, "spectrogram.png"), dpi=110)
+    if not args.no_pictures:
+        fig.savefig(os.path.join(args.out, "spectrogram.png"), dpi=args.dpi)
     plt.close(fig)
 
     freqs = np.fft.rfftfreq(len(src_cat), 1 / src_rate)
@@ -156,7 +192,8 @@ def main():
     ax.legend(fontsize=8, frameon=False)
     ax.set_title("spectrum, left channel, aligned material", fontsize=10, loc="left")
     fig.tight_layout()
-    fig.savefig(os.path.join(args.out, "spectrum.png"), dpi=110)
+    if not args.no_pictures:
+        fig.savefig(os.path.join(args.out, "spectrum.png"), dpi=args.dpi)
     plt.close(fig)
 
     result = {
@@ -173,9 +210,14 @@ def main():
         "comparedSamples": int(len(src_cat)),
         "firstLagSamples": lag,
         "bitrateKbps": args.kbps,
+        "receivedSeconds": round(seconds, 2),
+        "lostBlocks": lost,
+        "gaps": gaps,
+        "gapsPer10s": round(gaps / seconds * 10.0, 2) if seconds else 0.0,
+        "gapAtSamples": gap_at[:10],
     }
     print(json.dumps(result, indent=2, default=float))
-    with open(os.path.join(args.out, "numbers.json"), "w") as f:
+    with open(os.path.join(args.out, args.numbers), "w") as f:
         json.dump(result, f, indent=2)
 
 
