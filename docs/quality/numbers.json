@@ -1,5 +1,5 @@
 {
-  "label": "lossless pcm, frames the phone page received",
+  "label": "lossless pcm",
   "source": {
     "rate": 48000,
     "channels": 2,
@@ -8,16 +8,21 @@
   "received": {
     "rate": 48000,
     "channels": 2,
-    "samples": 293664
+    "samples": 960096
   },
-  "blocks": 15,
+  "blocks": 61,
   "blockSamples": 12000,
-  "bitExactBlocks": 13,
-  "medianSnrDb": 88.1,
-  "minSnrDb": 7.71,
+  "bitExactBlocks": 55,
+  "medianSnrDb": 82.07,
+  "minSnrDb": 67.74,
   "maxSnrDb": 88.14,
-  "medianMaxDiffLsb": 1.0,
-  "comparedSamples": 180000,
-  "firstLagSamples": 107905,
-  "bitrateKbps": 2884.0
+  "medianMaxDiffLsb": 1.03,
+  "comparedSamples": 732000,
+  "firstLagSamples": 226945,
+  "bitrateKbps": 3072.0,
+  "receivedSeconds": 20.0,
+  "lostBlocks": 0,
+  "gaps": 0,
+  "gapsPer10s": 0.0,
+  "gapAtSamples": []
 }
