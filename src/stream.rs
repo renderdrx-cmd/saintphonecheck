@@ -1,9 +1,10 @@
 //! The streaming thread: binds the port, runs the http server, feeds webrtc.
 //!
 //! Audio path: the audio thread writes stereo f32 into the ring; this thread
-//! resamples to 48 kHz, cuts 10 ms frames, encodes them with Opus and writes
-//! them into a TrackLocalStaticSample. WebRTC does DTLS, SRTP and ICE with
-//! local candidates only: no STUN, no TURN, nothing outside the LAN.
+//! resamples to 48 kHz, hands the samples to the lossless /pcm listeners as raw
+//! f32, and cuts 20 ms frames for Opus into a TrackLocalStaticSample. WebRTC
+//! does DTLS, SRTP and ICE with local candidates only: no STUN, no TURN,
+//! nothing outside the LAN.
 
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,7 +15,8 @@ use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use rtc::media_stream::MediaStreamTrack;
 use rtc::rtp_transceiver::rtp_sender::{
-    RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
+    RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
+    RtpCodecKind,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
@@ -33,12 +35,17 @@ use crate::http;
 use crate::ring::Consumer;
 use crate::state::{PhoneLink, Shared, Signal, PORT};
 
-/// Opus frame: 10 ms at 48 kHz. Small packets keep the jitter buffer small.
-const FRAME: usize = 480;
+/// Opus frame: 20 ms at 48 kHz. That is the frame size Opus is tuned for at a
+/// high bitrate, and it keeps the packet overhead low.
+const FRAME: usize = 960;
+const FRAME_MS: u64 = 20;
 const RATE: f64 = 48000.0;
 /// Payload type the media engine gives opus (see register_default_codecs).
 const OPUS_PT: u8 = 111;
 const SSRC: u32 = 0x5341_4e54; // "SANT"
+/// 320 kbps stereo on a lan: the wifi has room, so quality beats size.
+const OPUS_BITRATE: i32 = 320_000;
+const OPUS_FMTP: &str = "minptime=10;ptime=20;stereo=1;sprop-stereo=1;maxaveragebitrate=320000;useinbandfec=0;usedtx=0";
 
 pub fn spawn(shared: Arc<Shared>, consumer: Consumer) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
@@ -92,6 +99,10 @@ fn lan_ip() -> String {
     "127.0.0.1".to_string()
 }
 
+fn num_env(name: &str) -> Option<i32> {
+    std::env::var(name).ok().and_then(|v| v.parse().ok())
+}
+
 struct Peer {
     pc: Arc<dyn PeerConnection>,
     track: Arc<TrackLocalStaticSample>,
@@ -99,11 +110,33 @@ struct Peer {
 
 async fn pump(shared: Arc<Shared>, mut rx: UnboundedReceiver<Signal>, consumer: Consumer) {
     let mut peer: Option<Peer> = None;
-    let mut encoder = OpusEncoder::new(RATE as i32, 2, Application::Audio).ok();
+    let mut encoder = OpusEncoder::new(RATE as i32, 2, Application::Audio).ok().map(|mut e| {
+        // quality first: the defaults are 64 kbps at complexity 9, which is a
+        // telephone, not a mix
+        e.bitrate_bps = num_env("SPC_BITRATE").unwrap_or(OPUS_BITRATE);
+        e.complexity = num_env("SPC_COMPLEXITY").unwrap_or(10);
+        // SPC_PLAIN=1 leaves the rest at the library defaults; the bisect
+        // harness uses it to tell which setting breaks the decoder
+        if std::env::var("SPC_PLAIN").is_err() {
+            e.use_inband_fec = false;
+            e.use_dtx = false;
+            e.packet_loss_perc = 0;
+            e.force_channels = Some(2);
+            e.signal_type = Some(opus_pure::Signal::Music);
+        }
+        e
+    });
     let mut resampler = Resampler::new(shared.sample_rate.load(Ordering::Relaxed) as f64);
+    // 20 ms unless asked otherwise; SPC_FRAME_MS is for the bisect harness
+    let frame_ms: u64 = std::env::var("SPC_FRAME_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v: &u64| [10, 20, 40, 60].contains(v))
+        .unwrap_or(FRAME_MS);
+    let frame_size = (RATE * frame_ms as f64 / 1000.0) as usize;
     let mut raw = Vec::<f32>::new();
     let mut pcm = Vec::<f32>::new();
-    let mut frame = vec![0f32; FRAME * 2];
+    let mut frame = vec![0f32; frame_size * 2];
     let mut packet = vec![0u8; MAX_PACKET_BYTES];
 
     let mut ticker = tokio::time::interval(Duration::from_millis(2));
@@ -153,11 +186,32 @@ async fn pump(shared: Arc<Shared>, mut rx: UnboundedReceiver<Signal>, consumer: 
             }
         }
 
-        // audio: ring -> resampler -> 10 ms opus frames -> webrtc
+        // audio: ring -> resampler -> raw pcm to the lossless listeners /
+        // 20 ms opus frames to webrtc
         raw.clear();
         consumer.pop_into(&mut raw);
         if !raw.is_empty() {
             resampler.push(&raw, &mut pcm);
+        }
+
+        // lossless listeners get the same 48 khz stereo samples as raw f32,
+        // bit for bit, before any codec touches them
+        if !pcm.is_empty() && !shared.pcm_clients.lock().unwrap().is_empty() {
+            let mut bytes = Vec::with_capacity(pcm.len() * 4);
+            for sample in &pcm {
+                bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+            let chunk = Bytes::from(bytes);
+            shared.pcm_sent.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            let mut clients = shared.pcm_clients.lock().unwrap();
+            clients.retain(|(_, sender)| match sender.try_send(chunk.clone()) {
+                Ok(()) => true,
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    shared.pcm_dropped.fetch_add(1, Ordering::Relaxed);
+                    true
+                }
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
+            });
         }
 
         let Some(current) = peer.as_ref() else {
@@ -168,14 +222,14 @@ async fn pump(shared: Arc<Shared>, mut rx: UnboundedReceiver<Signal>, consumer: 
             continue;
         };
 
-        while pcm.len() >= FRAME * 2 {
-            frame.copy_from_slice(&pcm[..FRAME * 2]);
-            pcm.drain(..FRAME * 2);
-            if let Ok(written) = encoder.encode(&frame, FRAME, &mut packet) {
+        while pcm.len() >= frame_size * 2 {
+            frame.copy_from_slice(&pcm[..frame_size * 2]);
+            pcm.drain(..frame_size * 2);
+            if let Ok(written) = encoder.encode(&frame, frame_size, &mut packet) {
                 let sample = rtc::media::Sample {
                     data: Bytes::copy_from_slice(&packet[..written]),
                     timestamp: Instant::now(),
-                    duration: Duration::from_millis(10),
+                    duration: Duration::from_millis(frame_ms),
                     packet_timestamp: 0,
                     prev_dropped_packets: 0,
                     prev_padding_packets: 0,
@@ -248,6 +302,21 @@ async fn build(
     link: Arc<PhoneLink>,
 ) -> Result<Peer, Box<dyn std::error::Error + Send + Sync>> {
     let mut media = MediaEngine::default();
+    // register opus ourselves first: add_codec keeps the first codec for a
+    // payload type, so this is the one the offer carries
+    media.register_codec(
+        RTCRtpCodecParameters {
+            rtp_codec: RTCRtpCodec {
+                mime_type: "audio/opus".to_owned(),
+                clock_rate: 48000,
+                channels: 2,
+                sdp_fmtp_line: OPUS_FMTP.to_owned(),
+                rtcp_feedback: vec![],
+            },
+            payload_type: OPUS_PT,
+        },
+        RtpCodecKind::Audio,
+    )?;
     media.register_default_codecs()?;
 
     // local candidates only: no STUN, no TURN
@@ -290,7 +359,7 @@ async fn build(
                     mime_type: "audio/opus".to_owned(),
                     clock_rate: 48000,
                     channels: 2,
-                    sdp_fmtp_line: "minptime=10;useinbandfec=0;stereo=1".to_owned(),
+                    sdp_fmtp_line: OPUS_FMTP.to_owned(),
                     rtcp_feedback: vec![],
                 },
                 active: true,
@@ -342,6 +411,11 @@ async fn build(
             "saintphonecheck: offer {} bytes, {inline} inline candidates",
             local.sdp.len()
         );
+        for line in local.sdp.lines() {
+            if line.starts_with("a=fmtp:111") || line.starts_with("a=rtpmap:111") {
+                eprintln!("saintphonecheck: {line}");
+            }
+        }
         shared.report.set("offer", format!("{} bytes", local.sdp.len()));
         link.push(
             serde_json::json!({
@@ -372,6 +446,14 @@ async fn handle_message(peer: &Peer, msg: &serde_json::Value, shared: &Arc<Share
                     Ok(answer) => match peer.pc.set_remote_description(answer).await {
                         Ok(()) => {
                             eprintln!("saintphonecheck: answer accepted");
+                            for line in sdp.lines() {
+                                if line.starts_with("m=audio")
+                                    || line.starts_with("a=fmtp:")
+                                    || line.starts_with("a=rtpmap:111")
+                                {
+                                    eprintln!("saintphonecheck: answer {line}");
+                                }
+                            }
                             shared.report.resolve("answer");
                         }
                         Err(err) => {
@@ -434,49 +516,37 @@ impl Resampler {
         }
     }
 
+    /// Resample one block. `position` is fractional and kept across blocks, so
+    /// the read pointer of the next block starts exactly where this one stopped.
+    /// Index -1 is the last frame of the previous block; without it the seam
+    /// repeats one frame and drops another, which is a click every block.
     fn push(&mut self, input: &[f32], out: &mut Vec<f32>) {
         let frames = input.len() / 2;
         if frames == 0 {
             return;
         }
-        let get = |i: usize| -> [f32; 2] {
-            if i < frames {
-                [input[2 * i], input[2 * i + 1]]
+        let prev = self.last;
+        let get = |i: i64| -> [f32; 2] {
+            if i < 0 {
+                prev.unwrap_or([0.0, 0.0])
             } else {
-                self.last.unwrap_or([0.0, 0.0])
+                let i = (i as usize).min(frames - 1);
+                [input[2 * i], input[2 * i + 1]]
             }
         };
 
-        // continue from the last frame of the previous block
-        let mut index = 0usize;
-        if let Some(previous) = self.last {
-            while self.position < 1.0 {
-                let next = get(index);
-                let t = self.position as f32;
-                out.push(previous[0] + (next[0] - previous[0]) * t);
-                out.push(previous[1] + (next[1] - previous[1]) * t);
-                self.position += self.step;
-            }
-            self.position -= 1.0;
-        }
-
-        while self.position + self.step < frames as f64 {
-            let a = get(index);
-            let b = get(index + 1);
-            let t = self.position as f32;
+        while self.position < frames as f64 - 1.0 {
+            let floor = self.position.floor();
+            let t = (self.position - floor) as f32;
+            let a = get(floor as i64);
+            let b = get(floor as i64 + 1);
             out.push(a[0] + (b[0] - a[0]) * t);
             out.push(a[1] + (b[1] - a[1]) * t);
             self.position += self.step;
-            index = self.position as usize;
-            if index >= frames {
-                break;
-            }
         }
 
         self.last = Some([input[2 * (frames - 1)], input[2 * (frames - 1) + 1]]);
+        // the part of the block we did not read yet, ready for the next block
         self.position -= frames as f64;
-        if self.position < 0.0 {
-            self.position = 0.0;
-        }
     }
 }
