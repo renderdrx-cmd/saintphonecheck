@@ -1,6 +1,5 @@
-//! The tiny http server that the phone page talks to: the page itself, the
-//! four signalling endpoints the page already used with the test streamer, and
-//! /pcm, the raw stream the lossless path plays.
+//! The tiny http server that the phone page talks to: the page itself, and the
+//! four signalling endpoints the page already used with the test streamer.
 //! Plain http, plain std threads, no dependencies.
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -142,7 +141,10 @@ fn handle(mut stream: TcpStream, tx: UnboundedSender<Signal>, shared: Arc<Shared
 /// other stream. Nothing is compressed or processed on the way.
 fn pcm(mut stream: TcpStream, shared: &Arc<Shared>) {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let (tx, rx) = std::sync::mpsc::sync_channel::<bytes::Bytes>(32);
+    // one second of slack: a phone that pauses for a moment must not lose a
+    // chunk. the page reads this body in its own loop and never waits, and the
+    // jitter buffer in front of the audio clock covers what is left.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<bytes::Bytes>(512);
     shared.pcm_clients.lock().unwrap().push((id, tx));
 
     let head = "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncache-control: no-store\r\nconnection: close\r\n\r\n";
