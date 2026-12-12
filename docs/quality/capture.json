@@ -1,20 +1,32 @@
 {
   "path": "lossless",
-  "seconds": 6.58,
-  "recordedFrames": 311296,
-  "receivedFrames": 293664,
+  "seconds": 20.3,
+  "recordedFrames": 958464,
+  "receivedFrames": 960096,
   "recordedRate": 48000,
-  "wireKbps": 2884.6,
+  "wireBytes": 7797504,
+  "wireKbps": 3072.3,
   "state": "playing",
+  "audioDelay": 218,
+  "rtt": null,
   "pcm": {
     "connected": true,
-    "queuedMs": 25,
-    "underruns": 1,
-    "trims": 0,
+    "queuedFrames": 8064,
+    "queuedMs": 168,
+    "targetMs": 145,
+    "stutters": 0,
+    "overruns": 0,
+    "bytes": 8174592,
     "errors": 0,
     "startErrors": 0
   },
+  "stutter": 0,
+  "overruns": 0,
+  "bufferMs": 145,
+  "stallMs": 0,
+  "conn": null,
   "log": [
+    "phone: The ScriptProcessorNode is deprecated. Use AudioWorkletNode instead. (https://bit.ly/audio-worklet)",
     "phone: The ScriptProcessorNode is deprecated. Use AudioWorkletNode instead. (https://bit.ly/audio-worklet)"
   ]
 }
