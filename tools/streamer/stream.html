@@ -1,0 +1,479 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>test streamer</title>
+<style>
+  :root{
+    --bg:#0e0e0e;
+    --fg:#e9e9e9;
+    --mid:#8a8a8a;
+    --dim:#6f6f6f;
+    --line:#2c2c2c;
+  }
+  @media (prefers-color-scheme: light){
+    :root{ --bg:#f4f4f2; --fg:#141414; --mid:#5f5f5f; --dim:#5f5f5f; --line:#dcdcda; }
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0}
+  body{
+    min-height:100dvh;
+    display:flex;
+    flex-direction:column;
+    align-items:center;
+    justify-content:center;
+    background:var(--bg);
+    color:var(--fg);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+    font-size:16px;
+    line-height:1.5;
+    padding:40px 20px;
+    -webkit-font-smoothing:antialiased;
+  }
+  main{width:100%;max-width:420px}
+  h1{
+    margin:0 0 4px;
+    font-size:11px;
+    font-weight:400;
+    letter-spacing:.3em;
+    color:var(--mid);
+    text-transform:lowercase;
+  }
+  p{margin:0}
+  .modes{display:flex;gap:8px;margin:22px 0 0}
+  button{
+    -webkit-appearance:none;
+    appearance:none;
+    flex:1;
+    padding:14px 8px;
+    background:transparent;
+    color:var(--fg);
+    border:1px solid var(--line);
+    border-radius:2px;
+    font:inherit;
+    font-size:13px;
+    letter-spacing:.02em;
+    cursor:pointer;
+    transition:color 120ms linear, border-color 120ms linear;
+  }
+  button:hover,button:focus-visible,button[aria-pressed="true"]{
+    color:var(--mid);
+    border-color:var(--mid);
+    outline:none;
+  }
+  .hr{height:1px;background:var(--line);margin:22px 0;border:0}
+  .label{color:var(--dim);font-size:10px;letter-spacing:.14em;text-transform:lowercase}
+  .phone{
+    display:block;
+    margin:6px 0 0;
+    color:var(--fg);
+    font-size:15px;
+    letter-spacing:.01em;
+    font-variant-numeric:tabular-nums;
+    word-break:break-all;
+    text-decoration:none;
+    transition:color 120ms linear;
+  }
+  .phone:hover{color:var(--mid)}
+  .status{margin:14px 0 0;color:var(--mid);font-size:11px;letter-spacing:.06em;font-variant-numeric:tabular-nums}
+  .note{margin:14px 0 0;color:var(--dim);font-size:10px;line-height:1.7}
+</style>
+</head>
+<body>
+<main>
+  <h1>test streamer</h1>
+  <p class="status" id="audio">audio off</p>
+
+  <div class="modes">
+    <button type="button" data-mode="loop">loop</button>
+    <button type="button" data-mode="tone">tone</button>
+    <button type="button" data-mode="off">silence</button>
+  </div>
+
+  <hr class="hr">
+
+  <p class="label">open on the phone</p>
+  <a class="phone" id="phone" href="/">…</a>
+
+  <p class="status" id="peer">waiting for phone</p>
+
+  <p class="note">audio is stereo opus at 48 khz, peer to peer on this network.
+  the loop is 2 seconds: kick, hats, bass, a chord.</p>
+</main>
+<script>
+(function () {
+  'use strict';
+
+  var audioEl = document.getElementById('audio');
+  var peerEl = document.getElementById('peer');
+  var phoneEl = document.getElementById('phone');
+
+  var ac = null;
+  var master = null;
+  var dest = null;          // MediaStreamAudioDestinationNode: the track we send
+  var sources = [];         // nodes to stop when the mode changes
+  var loopBuffer = null;
+  var mode = null;
+  var sid = null;
+  var pc = null;
+  var dc = null;
+  var pending = [];
+  var offering = false;
+  var createdAt = 0;
+
+  function post(path, body) {
+    return fetch(path, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      cache: 'no-store'
+    }).then(function (r) { return r.json(); });
+  }
+
+  function sleep(ms) {
+    return new Promise(function (r) { setTimeout(r, ms); });
+  }
+
+  // ---- test signal --------------------------------------------------------
+
+  function kick(ctx, t) {
+    var o = ctx.createOscillator();
+    var g = ctx.createGain();
+    o.type = 'sine';
+    o.frequency.setValueAtTime(150, t);
+    o.frequency.exponentialRampToValueAtTime(44, t + 0.12);
+    g.gain.setValueAtTime(0.9, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.3);
+    o.connect(g);
+    g.connect(ctx.destination);
+    o.start(t);
+    o.stop(t + 0.32);
+  }
+
+  function hat(ctx, t, pan) {
+    var n = Math.round(ctx.sampleRate * 0.05);
+    var buf = ctx.createBuffer(1, n, ctx.sampleRate);
+    var ch = buf.getChannelData(0);
+    for (var i = 0; i < n; i++) {
+      ch[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / n, 8);
+    }
+    var s = ctx.createBufferSource();
+    s.buffer = buf;
+    var p = ctx.createStereoPanner();
+    p.pan.value = pan;
+    var g = ctx.createGain();
+    g.gain.value = 0.5;
+    s.connect(g);
+    g.connect(p);
+    p.connect(ctx.destination);
+    s.start(t);
+  }
+
+  function bass(ctx, t, hz, len) {
+    var o = ctx.createOscillator();
+    var f = ctx.createBiquadFilter();
+    var g = ctx.createGain();
+    o.type = 'triangle';
+    o.frequency.value = hz;
+    f.type = 'lowpass';
+    f.frequency.value = 340;
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime(0.5, t + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.001, t + len);
+    o.connect(f);
+    f.connect(g);
+    g.connect(ctx.destination);
+    o.start(t);
+    o.stop(t + len + 0.02);
+  }
+
+  function pluck(ctx, t, hz, pan, gain) {
+    var o = ctx.createOscillator();
+    var g = ctx.createGain();
+    var p = ctx.createStereoPanner();
+    o.type = 'sine';
+    o.frequency.value = hz;
+    p.pan.value = pan;
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime(gain, t + 0.008);
+    g.gain.exponentialRampToValueAtTime(0.0008, t + 0.9);
+    o.connect(g);
+    g.connect(p);
+    p.connect(ctx.destination);
+    o.start(t);
+    o.stop(t + 0.95);
+  }
+
+  async function buildLoop() {
+    if (loopBuffer) return loopBuffer;
+    var beats = [0, 0.5, 1, 1.5];
+    var off = new OfflineAudioContext(2, Math.round(48000 * 2), 48000);
+
+    beats.forEach(function (b, i) {
+      kick(off, b);
+      hat(off, b + 0.25, i % 2 ? -0.35 : 0.35);
+      bass(off, b, i % 2 ? 55 : 82.5, 0.42);
+    });
+    // a small chord that marks the top of the loop, left, centre, right
+    [440, 554.37, 659.25].forEach(function (hz, i) {
+      pluck(off, 0, hz, (i - 1) * 0.45, 0.14);
+      pluck(off, 1, hz, (i - 1) * 0.45, 0.1);
+    });
+
+    loopBuffer = await off.startRendering();
+    return loopBuffer;
+  }
+
+  function stopSources() {
+    sources.forEach(function (n) {
+      try { n.stop(); } catch (e) {}
+      try { n.disconnect(); } catch (e) {}
+    });
+    sources = [];
+  }
+
+  async function setMode(next) {
+    document.querySelectorAll('button[data-mode]').forEach(function (b) {
+      b.setAttribute('aria-pressed', String(b.dataset.mode === next));
+    });
+
+    if (next !== 'off' && !ac) {
+      ac = new AudioContext({ latencyHint: 'interactive', sampleRate: 48000 });
+      master = ac.createGain();
+      master.gain.value = 0.7;
+      dest = ac.createMediaStreamDestination();
+      master.connect(dest);
+      master.connect(ac.destination); // local monitor on the computer
+    }
+    if (ac && ac.state !== 'running') {
+      try { await ac.resume(); } catch (e) {}
+    }
+
+    stopSources();
+    mode = next === 'off' ? 'off' : next;
+
+    if (mode === 'loop') {
+      var buf = await buildLoop();
+      var s = ac.createBufferSource();
+      s.buffer = buf;
+      s.loop = true;
+      s.connect(master);
+      s.start();
+      sources.push(s);
+      audioEl.textContent = 'audio on · loop';
+    } else if (mode === 'tone') {
+      var o = ac.createOscillator();
+      var g = ac.createGain();
+      o.type = 'sine';
+      o.frequency.value = 440;
+      g.gain.value = 0.08;
+      o.connect(g);
+      g.connect(master);
+      o.start();
+      sources.push(o);
+      audioEl.textContent = 'audio on · tone 440 hz';
+    } else {
+      audioEl.textContent = 'audio off';
+    }
+
+    // the phone needs a track: if a peer connection is already up, add it now
+    if (pc && mode !== 'off' && dest && !pc.getSenders().some(function (s) { return s.track; })) {
+      // a fresh connection is simpler and more reliable than renegotiating
+      if (pc.connectionState === 'connected') {
+        peerEl.textContent = 'track changed · reopen the phone page';
+      }
+    }
+  }
+
+  // ---- webrtc -------------------------------------------------------------
+
+  function preferOpus(transceivers) {
+    if (!window.RTCRtpSender || !RTCRtpSender.getCapabilities) return;
+    var caps = RTCRtpSender.getCapabilities('audio');
+    if (!caps || !caps.codecs) return;
+    var opus = caps.codecs.filter(function (c) { return /opus/i.test(c.mimeType); });
+    if (!opus.length) return;
+    transceivers.forEach(function (t) {
+      if (t.setCodecPreferences) { try { t.setCodecPreferences(opus); } catch (e) {} }
+    });
+  }
+
+  function closePc() {
+    if (pc) { try { pc.close(); } catch (e) {} }
+    pc = null;
+    dc = null;
+    pending = [];
+  }
+
+  async function offer() {
+    if (offering) return;
+    offering = true;
+    try {
+      if (pc && (pc.connectionState === 'connected' || pc.connectionState === 'connecting')) return;
+      closePc();
+      createdAt = Date.now();
+
+      pc = new RTCPeerConnection({ iceServers: [], bundlePolicy: 'max-bundle' });
+
+      pc.onicecandidate = function (e) {
+        if (!e.candidate) return;
+        post('/api/send', {
+          sid: sid,
+          msg: { type: 'candidate', c: e.candidate.toJSON ? e.candidate.toJSON() : e.candidate }
+        }).catch(function () {});
+      };
+
+      pc.onconnectionstatechange = function () {
+        var s = pc.connectionState;
+        if (s === 'connected') peerEl.textContent = 'phone connected';
+        else if (s === 'failed' || s === 'disconnected' || s === 'closed') peerEl.textContent = 'phone lost';
+      };
+
+      dc = pc.createDataChannel('ping', { ordered: true });
+      dc.onmessage = function (e) {
+        try { dc.send(e.data); } catch (err) {}
+      };
+
+      if (dest && mode !== 'off') {
+        var track = dest.stream.getAudioTracks()[0];
+        var tr = pc.addTransceiver(track, { direction: 'sendonly', streams: [dest.stream] });
+        preferOpus([tr]);
+      } else {
+        preferOpus([pc.addTransceiver('audio', { direction: 'recvonly' })]);
+      }
+
+      await pc.setLocalDescription(await pc.createOffer());
+
+      if (dest && mode !== 'off') {
+        var sender = pc.getSenders().filter(function (s) { return s.track; })[0];
+        if (sender) {
+          try {
+            var params = sender.getParameters();
+            if (params.encodings && params.encodings[0]) {
+              params.encodings[0].maxBitrate = 128000;
+              params.encodings[0].networkPriority = 'high';
+            }
+            await sender.setParameters(params);
+          } catch (e) {}
+        }
+      }
+
+      post('/api/send', { sid: sid, msg: { type: 'offer', sdp: pc.localDescription } });
+
+      var queued = pending.splice(0);
+      for (var i = 0; i < queued.length; i++) {
+        try { await pc.addIceCandidate(queued[i]); } catch (e) {}
+      }
+    } finally {
+      setTimeout(function () { offering = false; }, 1500);
+    }
+  }
+
+  var got = [];
+
+  async function onMessage(m) {
+    if (!m || !m.type) return;
+    got.push(m.type);
+
+    if (m.type === 'peer') {
+      peerEl.textContent = 'phone here';
+      if (!pc) offer();
+      return;
+    }
+
+    if (m.type === 'ready') {
+      if (!pc || (pc.connectionState !== 'connected' && pc.connectionState !== 'connecting')) offer();
+      return;
+    }
+
+    if (m.type === 'answer') {
+      if (!pc || pc.currentRemoteDescription) return;
+      try { await pc.setRemoteDescription(m.sdp); } catch (e) { console.warn('setRemoteDescription failed', e && e.message); }
+      var queued = pending.splice(0);
+      for (var i = 0; i < queued.length; i++) {
+        try { await pc.addIceCandidate(queued[i]); } catch (e) {}
+      }
+      return;
+    }
+
+    if (m.type === 'candidate') {
+      if (!m.c) return;
+      if (pc && pc.remoteDescription && pc.remoteDescription.type) {
+        pc.addIceCandidate(m.c).catch(function (e) { console.warn('candidate failed', e && e.message); });
+      } else {
+        pending.push(m.c);
+      }
+      return;
+    }
+
+    if (m.type === 'peer-left') {
+      closePc();
+      peerEl.textContent = 'waiting for phone';
+    }
+  }
+
+  function poll() {
+    (async function loop() {
+      while (sid) {
+        var r;
+        try {
+          var res = await fetch('/api/poll?sid=' + encodeURIComponent(sid), { cache: 'no-store' });
+          if (!res.ok) throw new Error('poll ' + res.status);
+          r = await res.json();
+        } catch (e) {
+          await sleep(800);
+          continue;
+        }
+        for (var i = 0; i < r.messages.length; i++) {
+          try { await onMessage(r.messages[i]); } catch (e) {}
+        }
+      }
+    })();
+  }
+
+  async function join() {
+    var j = await post('/api/join', { role: 'sender' });
+    sid = j.sid;
+    poll();
+  }
+
+  // ---- page ---------------------------------------------------------------
+
+  document.querySelectorAll('button[data-mode]').forEach(function (b) {
+    b.addEventListener('click', async function () {
+      try { await join(); } catch (e) {}
+      await setMode(b.dataset.mode);
+      b.blur();
+    });
+  });
+
+  // measurement hook for the desktop test script; harmless for the page
+  window.__stream = function () {
+    return {
+      sid: sid,
+      mode: mode,
+      pc: pc && pc.connectionState,
+      ice: pc && pc.iceConnectionState,
+      gather: pc && pc.iceGatheringState,
+      remote: pc && pc.remoteDescription && pc.remoteDescription.type,
+      local: pc && pc.localDescription && pc.localDescription.type,
+      dc: dc && dc.readyState,
+      got: got.slice(),
+      audio: audioEl.textContent,
+      channels: dest ? dest.stream.getAudioTracks()[0].getSettings().channelCount : null
+    };
+  };
+
+  fetch('/api/info', { cache: 'no-store' })
+    .then(function (r) { return r.json(); })
+    .then(function (j) {
+      phoneEl.textContent = j.phone;
+      phoneEl.href = j.phone;
+    })
+    .catch(function () {});
+})();
+</script>
+</body>
+</html>
