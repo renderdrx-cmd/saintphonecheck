@@ -10,8 +10,8 @@ python3 tools/quality/make_source.py                      # docs/quality/source.
 SPC_SECONDS=60 python3 tools/quality/make_source.py       # source-60s.wav, for the long runs
 SPC_WAV=docs/quality/source.wav cargo run --bin streamtest # the engine, fed with that file
 node tools/quality.mjs                                    # records the phone page
-python3 tools/quality/analyze.py \\
-    docs/quality/source.wav docs/quality/page-received.wav --kbps 3072
+python3 tools/quality/analyze.py docs/quality/source.wav \
+    docs/quality/page-received.wav --kbps 3072
 tools/quality/gaprun.sh                                   # the 60 s runs at each host rate
 ```
 
