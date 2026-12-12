@@ -6,10 +6,16 @@ on:
   pull_request:
   workflow_dispatch:
 
+env:
+  # the release this build feeds; bump it with the tag
+  VERSION: 0.1.0
+
 jobs:
   windows-x64:
     name: windows x64 vst3
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -37,3 +43,32 @@ jobs:
           path: |
             saintphonecheck-windows-x64.zip
             saintphonecheck.vst3/Contents/x86_64-win/saintphonecheck.vst3
+
+      # the release download: same bundle, plus the install note and a sha256
+      - name: make the release zip
+        shell: pwsh
+        run: |
+          $name = "saintphonecheck-${{ env.VERSION }}-windows-x64"
+          $lines = @(
+            "saintphonecheck ${{ env.VERSION }}",
+            "",
+            "1. copy the folder saintphonecheck.vst3 into C:\Program Files\Common Files\VST3\",
+            "2. start it in your daw, allow the firewall prompt for private networks",
+            "3. open the editor and scan the qr code with the phone on the same wifi, then tap `"tap to listen`"",
+            "",
+            "to remove it: delete saintphonecheck.vst3 from C:\Program Files\Common Files\VST3\"
+          )
+          $lines | Set-Content -Encoding utf8 INSTALL.txt
+          Compress-Archive -Path "saintphonecheck.vst3", "INSTALL.txt" -DestinationPath "$name.zip" -Force
+          $hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name.zip" | Set-Content -Encoding ascii "$name.zip.sha256"
+          Write-Host "$hash"
+
+      - name: attach the release assets
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $name = "saintphonecheck-${{ env.VERSION }}-windows-x64"
+          gh release upload "v${{ env.VERSION }}" "$name.zip" "$name.zip.sha256" --clobber
