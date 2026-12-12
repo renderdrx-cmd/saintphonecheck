@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="dark light">
-<title>tap to listen</title>
+<title>saintphonecheck</title>
 <style>
   :root{
     --bg:#0e0e0e;
@@ -40,45 +40,60 @@
     -webkit-tap-highlight-color:transparent;
     overflow:hidden;
   }
-  main{width:100%;max-width:320px}
-  #listen{
+  main{width:100%;max-width:320px;text-align:center}
+  #main{
+    margin:0;
+    color:var(--fg);
+    font-size:15px;
+    letter-spacing:.02em;
+    font-variant-numeric:tabular-nums;
+  }
+  #level{
+    width:120px;
+    height:1px;
+    margin:16px auto 0;
+    background:var(--line);
+    overflow:hidden;
+  }
+  #fill{
+    display:block;
+    width:0%;
+    height:100%;
+    background:var(--mid);
+    transition:width 90ms linear;
+  }
+  #tap{
     -webkit-appearance:none;
     appearance:none;
     display:block;
-    width:100%;
-    padding:30px 16px;
+    margin:18px auto 0;
+    padding:5px 8px;
     background:transparent;
-    color:var(--fg);
+    color:var(--dim);
     border:1px solid var(--line);
     border-radius:2px;
     font:inherit;
-    font-size:15px;
-    letter-spacing:.02em;
+    font-size:10px;
+    letter-spacing:.06em;
     cursor:pointer;
-    transition:color 120ms linear, border-color 120ms linear;
   }
-  #listen:hover,
-  #listen:focus-visible,
-  #listen:active{
+  #tap:hover,#tap:focus-visible,#tap:active{
     color:var(--mid);
     border-color:var(--mid);
     outline:none;
   }
-  #state{
-    margin:22px 0 0;
-    text-align:center;
-    color:var(--mid);
-    font-size:11px;
-    letter-spacing:.3em;
-    font-variant-numeric:tabular-nums;
-  }
   #latency{
-    margin:6px 0 0;
-    text-align:center;
+    margin:14px 0 0;
     color:var(--dim);
-    font-size:11px;
+    font-size:10px;
     letter-spacing:.05em;
     font-variant-numeric:tabular-nums;
+  }
+  #path{
+    margin:6px 0 0;
+    color:var(--dim);
+    font-size:10px;
+    letter-spacing:.05em;
   }
   footer{
     position:fixed;
@@ -91,12 +106,6 @@
   .tip{
     margin:0;
     color:var(--dim);
-    font-size:11px;
-    letter-spacing:.03em;
-  }
-  .help{
-    margin:7px 0 0;
-    color:var(--dim);
     font-size:10px;
     line-height:1.6;
     letter-spacing:.02em;
@@ -106,42 +115,55 @@
 </head>
 <body>
 <main>
-  <button id="listen" type="button">tap to listen</button>
-  <p id="state" hidden>lost</p>
+  <p id="main">waiting for sound</p>
+  <div id="level"><i id="fill"></i></div>
+  <button id="tap" type="button" hidden>tap to start</button>
   <p id="latency" hidden>latency: —</p>
+  <p id="path" hidden>—</p>
 </main>
 <footer>
-  <p class="tip">no sound? check the silent switch</p>
-  <p class="help" id="help">still nothing? turn the silent switch off and raise the volume.</p>
+  <p class="tip">no sound? check the silent switch, then raise the volume.</p>
 </footer>
 <script>
 (function () {
   'use strict';
 
-  var stateEl = document.getElementById('state');
+  var mainEl = document.getElementById('main');
   var latEl = document.getElementById('latency');
-  var helpEl = document.getElementById('help');
-  var listenEl = document.getElementById('listen');
+  var tapEl = document.getElementById('tap');
+  var fillEl = document.getElementById('fill');
+  var pathEl = document.getElementById('path');
 
   var sid = null;
   var pc = null;
   var dc = null;
-  var ac = null;          // AudioContext that plays the stream and reports the output timestamp
-  var srcNode = null;     // MediaStreamAudioSourceNode
+  var ac = null;          // the output context: plays both paths
+  var master = null;      // everything that reaches the speakers goes through this
+  var analyser = null;
+  var recNode = null;     // ScriptProcessorNode used only for the record hook
+  var recording = null;   // [[L...],[R...]] recorded from the output graph
+  var rawRecording = null; // [[L...],[R...]] exactly the frames the page received
+  var srcNode = null;     // opus path: the received track
+  var pcmNode = null;     // lossless path: the raw pcm player
+  var pcm = null;         // pcm queue state
+  var path = 'lossless';  // from the plug-in setting, or ?path=opus
+  var audioEl = null;
   var playing = false;
-  var rtts = [];          // last round-trip samples, ms
+  var blocked = false;    // the browser wants a gesture before audio starts
+  var rtts = [];
   var pings = 0;
   var lastPingAt = 0;
   var meter = null;
   var lastBytes = 0;
-  var idleTicks = 0;
-  var pending = [];       // ICE candidates that arrived before the peer connection
-  var audioEl = null;
+  var pending = [];
+  var gotM = [];
+  var shown = null;
+  var last = { audio: null, rtt: null };
 
-  // ---- small helpers ------------------------------------------------------
+  // ---- helpers ------------------------------------------------------------
 
-  function post(path, body) {
-    return fetch(path, {
+  function post(pathname, body) {
+    return fetch(pathname, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
@@ -153,15 +175,23 @@
     return new Promise(function (r) { setTimeout(r, ms); });
   }
 
-  function setState(text) {
-    if (stateEl.textContent === text && !stateEl.hidden) return;
-    stateEl.hidden = false;
-    stateEl.textContent = text;
+  function setMain(text) {
+    if (mainEl.textContent !== text) mainEl.textContent = text;
   }
 
-  // ---- audio output -------------------------------------------------------
-  // The tap is the only moment iOS lets a page start audio, so everything that
-  // makes sound is built inside the click handler.
+  // ---- state --------------------------------------------------------------
+  // waiting for sound -> playing. a tap is asked for only when the browser
+  // blocks playback, and one tap clears it for the rest of the session.
+
+  function render() {
+    setMain(playing ? 'playing' : (blocked ? 'tap to start' : 'waiting for sound'));
+    tapEl.hidden = !blocked;
+    if (!playing) fillEl.style.width = '0%';
+  }
+
+  // ---- output graph -------------------------------------------------------
+  // the stream goes straight to the speakers: no gain, no filters, no
+  // processing of any kind. the recorder taps the same node with silence.
 
   function makeContext() {
     try {
@@ -171,20 +201,174 @@
     }
   }
 
-  function attach(stream) {
-    var ok = false;
-    if (ac) {
-      try {
-        if (srcNode) { try { srcNode.disconnect(); } catch (e) {} }
-        srcNode = ac.createMediaStreamSource(stream);
-        srcNode.connect(ac.destination);
-        ok = true;
-      } catch (e) {
-        srcNode = null;
-      }
+  function graph() {
+    if (!ac) ac = makeContext();
+    if (!ac) return false;
+    if (!master) {
+      master = ac.createGain();
+      master.gain.value = 1;
+      master.connect(ac.destination);
+
+      analyser = ac.createAnalyser();
+      analyser.fftSize = 512;
+      master.connect(analyser);
+
+      // record hook: taps what is played, adds nothing to the output
+      recNode = ac.createScriptProcessor(4096, 2, 2);
+      recNode.onaudioprocess = function (e) {
+        if (!recording) return;
+        recording[0].push(new Float32Array(e.inputBuffer.getChannelData(0)));
+        recording[1].push(new Float32Array(e.inputBuffer.getChannelData(1)));
+      };
+      master.connect(recNode);
+      var mute = ac.createGain();
+      mute.gain.value = 0;
+      recNode.connect(mute);
+      mute.connect(ac.destination);
     }
-    if (!ok) {
-      // fallback: play the stream with a media element (no output timestamp then)
+    return true;
+  }
+
+  function canStart() {
+    return !!ac && ac.state === 'running';
+  }
+
+  function resume() {
+    if (!graph()) { blocked = true; render(); return Promise.resolve(false); }
+    var p = ac.resume();
+    return (p && p.then ? p : Promise.resolve()).then(function () {
+      blocked = ac.state !== 'running';
+      playing = !blocked && (path === 'lossless' ? !!(pcm && pcm.frames > 0) : !!srcNode);
+      render();
+      if (playing) measure();
+      return playing;
+    }, function () {
+      blocked = true;
+      render();
+      return false;
+    });
+  }
+
+  // ---- lossless path: raw f32 pcm over one plain http body ----------------
+  // 48 khz stereo, little endian, no header. a small queue in front of the
+  // audio clock; it trims only if it falls far behind, and counts that.
+
+  var TARGET_MS = 60;
+
+  function pcmPlayer() {
+    pcmNode = ac.createScriptProcessor(1024, 0, 2);
+    pcmNode.onaudioprocess = function (e) {
+      var left = e.outputBuffer.getChannelData(0);
+      var right = e.outputBuffer.getChannelData(1);
+      var n = left.length;
+      if (!pcm || pcm.frames < n) {
+        // nothing to play yet: silence, and say so
+        for (var z = 0; z < n; z++) { left[z] = 0; right[z] = 0; }
+        if (pcm && pcm.frames === 0) pcm.underruns++;
+        return;
+      }
+      for (var i = 0; i < n; i++) {
+        left[i] = pcm.left[pcm.head];
+        right[i] = pcm.right[pcm.head];
+        pcm.head = (pcm.head + 1) & pcm.mask;
+      }
+      pcm.frames -= n;
+    };
+    pcmNode.connect(master);
+  }
+
+  async function startLossless() {
+    if (!graph()) return;
+    if (!pcmNode) pcmPlayer();
+    var res;
+    try {
+      res = await fetch('/pcm', { cache: 'no-store' });
+    } catch (e) {
+      return fallback('fetch failed');
+    }
+    if (!res.ok || !res.body) return fallback('http ' + res.status);
+
+    pcm.connected = true;
+    var reader = res.body.getReader();
+    var carry = new Uint8Array(0);
+    try {
+      while (true) {
+        var r = await reader.read();
+        if (r.done) break;
+        var value = r.value;
+        // glue the odd byte tail onto the next chunk
+        var bytes;
+        if (carry.length) {
+          bytes = new Uint8Array(carry.length + value.length);
+          bytes.set(carry, 0);
+          bytes.set(value, carry.length);
+        } else {
+          bytes = value;
+        }
+        var usable = bytes.length & ~7; // whole stereo f32 frames only
+        carry = bytes.slice(usable);
+        if (usable) pushPcm(bytes.subarray(0, usable));
+        pcm.bytes += usable;
+      }
+    } catch (e) {
+      pcm.errors++;
+    }
+    pcm.connected = false;
+    playing = false;
+    render();
+  }
+
+  function pushPcm(bytes) {
+    var frames = bytes.length >> 3;
+    var view = new DataView(bytes.buffer, bytes.byteOffset, frames << 3);
+    // keep at most two seconds; drop the oldest half if the queue runs away
+    if (pcm.frames + frames > pcm.left.length - 1) {
+      pcm.trims++;
+      pcm.head = (pcm.head + Math.floor(pcm.frames / 2)) & pcm.mask;
+      pcm.frames -= Math.floor(pcm.frames / 2);
+      frames = Math.min(frames, pcm.left.length - 1 - pcm.frames);
+    }
+    for (var i = 0; i < frames; i++) {
+      var l = view.getFloat32(i * 8, true);
+      var r = view.getFloat32(i * 8 + 4, true);
+      var at = (pcm.head + pcm.frames + i) & pcm.mask;
+      pcm.left[at] = l;
+      pcm.right[at] = r;
+      if (rawRecording) { rawRecording[0].push(l); rawRecording[1].push(r); }
+    }
+    pcm.frames += frames;
+    if (!playing && pcm.frames > 0 && canStart()) {
+      playing = true;
+      blocked = false;
+      render();
+      measure();
+    }
+  }
+
+  function makeQueue() {
+    var size = 1;
+    var want = 96000 * 2; // two seconds at most
+    while (size < want) size <<= 1;
+    return {
+      left: new Float32Array(size),
+      right: new Float32Array(size),
+      mask: size - 1,
+      head: 0,
+      frames: 0,
+      bytes: 0,
+      underruns: 0,
+      trims: 0,
+      errors: 0,
+      connected: false,
+      startErrors: 0
+    };
+  }
+
+  // ---- opus path: the received webrtc track -------------------------------
+
+  function attach(stream) {
+    window.__stream = stream;
+    if (!graph()) {
       audioEl = audioEl || document.createElement('audio');
       audioEl.autoplay = true;
       audioEl.setAttribute('playsinline', '');
@@ -193,18 +377,50 @@
       if (!audioEl.parentNode) document.body.appendChild(audioEl);
       var p = audioEl.play();
       if (p && p.catch) p.catch(function () {});
+      playing = canStart();
+      blocked = !playing;
+      render();
+      return;
     }
-    if (ac && ac.state !== 'running') { var q = ac.resume(); if (q && q.catch) q.catch(function () {}); }
-    playing = true;
-    setState('streaming');
+    if (srcNode) { try { srcNode.disconnect(); } catch (e) {} }
+    try {
+      srcNode = ac.createMediaStreamSource(stream);
+      srcNode.connect(master);
+    } catch (e) {
+      srcNode = null;
+    }
+    playing = canStart() && !!srcNode;
+    blocked = !playing;
+    render();
+    if (playing) measure();
+  }
+
+  function fallback(reason) {
+    if (path === 'lossless') {
+      path = 'opus';
+      pcm.startErrors++;
+      pcm.lastError = reason;
+      label();
+      if (pcmNode) { try { pcmNode.disconnect(); } catch (e) {} pcmNode = null; }
+    }
+  }
+
+  // ---- level --------------------------------------------------------------
+
+  var levelBuf = null;
+  function level() {
+    if (!analyser) return 0;
+    if (!levelBuf) levelBuf = new Uint8Array(analyser.fftSize);
+    analyser.getByteTimeDomainData(levelBuf);
+    var sum = 0;
+    for (var i = 0; i < levelBuf.length; i++) {
+      var v = (levelBuf[i] - 128) / 128;
+      sum += v * v;
+    }
+    return Math.sqrt(sum / levelBuf.length);
   }
 
   // ---- latency ------------------------------------------------------------
-  // audio delay = network one way (rtt / 2) + jitter buffer + decode + output
-  // buffer. The output part comes from AudioContext.getOutputTimestamp():
-  // contextTime is the sample the speaker is playing now, currentTime is the
-  // sample the mixer has reached. The gap between them is the audio delay the
-  // page cannot remove.
 
   function outputDelay() {
     if (!ac || typeof ac.getOutputTimestamp !== 'function') return 0;
@@ -230,10 +446,21 @@
     var dec = 0;
     var bytes = lastBytes;
 
-    if (!pc) {
-      draw(rtt, null);
+    if (playing) {
+      var rms = level();
+      fillEl.style.width = Math.min(100, Math.round(Math.sqrt(rms) * 180)) + '%';
+      if (!meter) meter = setInterval(tick, 700);
+    } else {
+      fillEl.style.width = '0%';
+    }
+
+    if (path === 'lossless') {
+      var queued = pcm ? Math.round((pcm.frames / 48000) * 1000) : 0;
+      draw(rtt, queued ? Math.round(out + queued) : null);
       return;
     }
+
+    if (!pc) { draw(rtt, null); return; }
 
     pc.getStats().then(function (report) {
       report.forEach(function (r) {
@@ -243,24 +470,16 @@
         if (r.framesDecoded) dec = (r.totalDecodeTime / r.framesDecoded) * 1000;
         bytes = r.bytesReceived || 0;
       });
-
       var audio = Math.round(out + jb + dec + (rtt ? rtt / 2 : 0));
       draw(rtt, audio);
-
       if (bytes > lastBytes && bytes > 0) {
-        idleTicks = 0;
-        setState('streaming');
-      } else if (playing || pc.connectionState === 'connected') {
-        idleTicks++;
-        if (idleTicks > 3 && pc.connectionState !== 'connected') setState('lost');
-        else if (idleTicks > 3) setState('connected');
+        if (!playing && canStart()) { playing = true; blocked = false; render(); }
+        else if (!playing) { blocked = true; render(); }
       }
       lastBytes = bytes;
     }).catch(function () { draw(rtt, null); });
   }
 
-  var shown = null;
-  var last = { audio: null, rtt: null };
   function draw(rtt, audio) {
     last = { audio: audio, rtt: rtt };
     var text = 'latency: ' + (audio == null ? '—' : audio) + ' ms audio · ' + (rtt == null ? '—' : rtt) + ' ms rtt';
@@ -270,7 +489,12 @@
     latEl.textContent = text;
   }
 
-  // ---- signalling ---------------------------------------------------------
+  function label() {
+    pathEl.hidden = false;
+    pathEl.textContent = path === 'lossless' ? 'lossless pcm 48 khz stereo' : 'opus 320 kbps 48 khz stereo';
+  }
+
+  // ---- signalling (opus path) ---------------------------------------------
 
   function poll() {
     (async function loop() {
@@ -291,16 +515,9 @@
     })();
   }
 
-  var gotM = [];
-
   async function onMessage(m) {
     if (!m || !m.type) return;
     gotM.push(m.type);
-
-    if (m.type === 'peer') {
-      if (!pc) post('/api/send', { sid: sid, msg: { type: 'ready' } });
-      return;
-    }
 
     if (m.type === 'offer') {
       await answer(m.sdp);
@@ -310,7 +527,7 @@
     if (m.type === 'candidate') {
       if (!m.c) return;
       if (pc && pc.remoteDescription && pc.remoteDescription.type) {
-        pc.addIceCandidate(m.c).catch(function (e) { console.warn('candidate failed', e && e.message); });
+        pc.addIceCandidate(m.c).catch(function () {});
       } else {
         pending.push(m.c);
       }
@@ -319,7 +536,8 @@
 
     if (m.type === 'peer-left') {
       closePc();
-      setState('lost');
+      playing = false;
+      render();
     }
   }
 
@@ -327,10 +545,7 @@
     if (pc) { try { pc.close(); } catch (e) {} }
     pc = null;
     dc = null;
-    playing = false;
     lastBytes = 0;
-    idleTicks = 0;
-    if (meter) { clearInterval(meter); meter = null; }
   }
 
   function preferOpus(transceivers) {
@@ -372,81 +587,74 @@
 
     pc.ontrack = function (e) {
       var stream = (e.streams && e.streams[0]) || new MediaStream([e.track]);
-      attach(stream);
+      if (path === 'opus') attach(stream);
+      else window.__stream = stream; // kept for the fallback and the probe
     };
 
     pc.onconnectionstatechange = function () {
       var s = pc.connectionState;
-      if (s === 'failed' || s === 'disconnected' || s === 'closed') setState('lost');
-      else if (s === 'connected') { if (!playing) setState('connected'); }
+      if ((s === 'failed' || s === 'disconnected' || s === 'closed') && path === 'opus') {
+        playing = false;
+        render();
+      }
     };
 
     preferOpus([pc.addTransceiver('audio', { direction: 'recvonly' })]);
 
-    try {
-      await pc.setRemoteDescription(sdp);
-    } catch (e) {
-      console.warn('setRemoteDescription failed', e && e.message);
-      throw e;
-    }
+    await pc.setRemoteDescription(sdp);
 
     for (var i = 0; i < pending.length; i++) {
-      try { await pc.addIceCandidate(pending[i]); } catch (e) { console.warn('candidate failed', e && e.message); }
+      try { await pc.addIceCandidate(pending[i]); } catch (e) {}
     }
     pending = [];
 
-    try {
-      await pc.setLocalDescription(await pc.createAnswer());
-    } catch (e) {
-      console.warn('setLocalDescription failed', e && e.message);
-      throw e;
-    }
+    await pc.setLocalDescription(await pc.createAnswer());
     post('/api/send', { sid: sid, msg: { type: 'answer', sdp: pc.localDescription } });
 
-    // ask for the smallest playout buffer the browser will give us
     try {
       var rcv = pc.getReceivers()[0];
-      if (rcv) { rcv.playoutDelayHint = 0; rcv.jitterBufferTarget = 0; }
+      if (rcv) { rcv.jitterBufferTarget = 60; }
     } catch (e) {}
 
-    if (!meter) meter = setInterval(tick, 700);
+    if (!meter && playing) meter = setInterval(tick, 700);
   }
 
   // ---- boot ---------------------------------------------------------------
+  // the page joins by itself; the tap is only for browsers that will not start
+  // audio without a gesture. one tap, then never again.
 
   async function boot() {
-    if (!ac) ac = makeContext();
-    if (ac) {
-      try { await ac.resume(); } catch (e) {}
-    }
-
-    setState('lost');
-    latencyVisible();
-
-    if (sid) {
-      // a second tap: resume audio and keep the session
-      if (pc && dc && dc.readyState === 'open') return;
-      return;
-    }
-
+    var override = new URLSearchParams(location.search).get('path');
     try {
-      var j = await post('/api/join', { role: 'receiver' });
+      var info = await (await fetch('/api/info', { cache: 'no-store' })).json();
+      path = override === 'opus' ? 'opus' : (info.path === 'opus' ? 'opus' : 'lossless');
+    } catch (e) {
+      path = override === 'opus' ? 'opus' : 'lossless';
+    }
+    label();
+
+    graph();
+    blocked = !!(ac && ac.state !== 'running');
+    render();
+
+    if (path === 'lossless') startLossless();
+    else join();
+  }
+
+  function join() {
+    if (sid) return;
+    post('/api/join', { role: 'receiver' }).then(function (j) {
       sid = j.sid;
       poll();
-      if (j.peer) post('/api/send', { sid: sid, msg: { type: 'ready' } });
-    } catch (e) {
-      setState('lost');
+    }).catch(function () {});
+  }
+
+  tapEl.addEventListener('click', async function () {
+    tapEl.blur();
+    await resume();
+    if (!playing) {
+      if (path === 'lossless' && !pcm.connected) startLossless();
     }
-  }
-
-  function latencyVisible() {
-    if (!latEl.textContent) latEl.textContent = 'latency: —';
-    latEl.hidden = false;
-  }
-
-  listenEl.addEventListener('click', function () {
-    listenEl.blur();
-    boot();
   });
 
   document.addEventListener('visibilitychange', function () {
@@ -455,18 +663,40 @@
     }
   });
 
-  // measurement hooks for the desktop test script; harmless for the page
+  // ---- hooks for the desktop check; harmless for the page -----------------
+
   window.__mix = function () {
-    return { state: stateEl.textContent, text: latEl.textContent, rtts: rtts.slice(), bytes: lastBytes, playing: playing, sid: !!sid,       conn: pc && pc.connectionState,
+    return {
+      state: mainEl.textContent,
+      text: latEl.textContent,
+      path: path,
+      bytes: lastBytes,
+      playing: playing,
+      blocked: blocked,
+      conn: pc && pc.connectionState,
       ice: pc && pc.iceConnectionState,
-      gather: pc && pc.iceGatheringState,
       got: gotM.slice(),
+      rtts: rtts.slice(),
+      pcm: pcm ? {
+        connected: pcm.connected,
+        queuedFrames: pcm.frames,
+        queuedMs: Math.round((pcm.frames / 48000) * 1000),
+        bytes: pcm.bytes,
+        underruns: pcm.underruns,
+        trims: pcm.trims,
+        errors: pcm.errors,
+        startErrors: pcm.startErrors,
+        lastError: pcm.lastError
+      } : null,
       lat: last
     };
   };
 
   window.__dbg = async function () {
-    if (!pc) return null;
+    var out = { path: path };
+    if (pcm) out.pcm = window.__mix().pcm;
+    if (ac) out.ctx = { state: ac.state, sampleRate: ac.sampleRate, baseLatency: ac.baseLatency };
+    if (!pc) return out;
     var report = await pc.getStats();
     var inbound = null;
     var codec = null;
@@ -476,24 +706,99 @@
         codec = { mimeType: r.mimeType, clockRate: r.clockRate, channels: r.channels, fmtp: r.sdpFmtpLine };
       }
     });
-    var ts = ac && ac.getOutputTimestamp ? ac.getOutputTimestamp() : null;
-    return {
-      conn: pc.connectionState,
-      outTs: ts,
-      ctx: ac ? { state: ac.state, sampleRate: ac.sampleRate, baseLatency: ac.baseLatency, currentTime: ac.currentTime } : null,
-      inbound: inbound ? {
-        jitterBufferDelay: inbound.jitterBufferDelay,
-        jitterBufferEmittedCount: inbound.jitterBufferEmittedCount,
-        framesDecoded: inbound.framesDecoded,
-        totalDecodeTime: inbound.totalDecodeTime,
-        bytesReceived: inbound.bytesReceived,
-        packetsReceived: inbound.packetsReceived,
-        totalSamplesReceived: inbound.totalSamplesReceived,
-        concealmentEvents: inbound.concealmentEvents
-      } : null,
-      codec: codec
-    };
+    out.conn = pc.connectionState;
+    out.codec = codec;
+    out.inbound = inbound ? JSON.parse(JSON.stringify(inbound)) : null;
+    return out;
   };
+
+  // recording hook: returns 16 bit stereo wav as base64 of what was played
+  window.__recordStart = function () {
+    if (!graph()) return false;
+    recording = [[], []];
+    rawRecording = [[], []];
+    return true;
+  };
+
+  // two takes: what the graph played, and the frames the page received
+  window.__recordStop = function (rate) {
+    if (!recording) return null;
+    var rec = recording;
+    var raw = rawRecording;
+    recording = null;
+    rawRecording = null;
+    var played = toWav(rec, rate);
+    var got = toWav(raw, rate);
+    if (!played) return null;
+    played.received = got;
+    return played;
+  };
+
+  function toWav(rec, rate) {
+    if (!rec) return null;
+    var a = rec[0], b = rec[1];
+    var plain = a.length > 0 && typeof a[0] === 'number';
+    var frames = plain ? a.length : a.reduce(function (n, c) { return n + c.length; }, 0);
+    if (!frames) return null;
+
+    var L = new Float32Array(frames);
+    var R = new Float32Array(frames);
+    if (plain) {
+      for (var p0 = 0; p0 < frames; p0++) { L[p0] = a[p0]; R[p0] = b[p0]; }
+    } else {
+      var at = 0;
+      for (var i = 0; i < a.length; i++) {
+        if (a[i].length) { L.set(a[i], at); at += a[i].length; }
+      }
+      at = 0;
+      for (var j = 0; j < b.length; j++) {
+        if (b[j].length) { R.set(b[j], at); at += b[j].length; }
+      }
+    }
+
+    var sr = rate || (ac && ac.sampleRate) || 48000;
+    var header = 44;
+    var buf = new ArrayBuffer(header + frames * 4);
+    var view = new DataView(buf);
+    var put = function (off, str) {
+      for (var k = 0; k < str.length; k++) view.setUint8(off + k, str.charCodeAt(k));
+    };
+    put(0, 'RIFF');
+    view.setUint32(4, 36 + frames * 4, true);
+    put(8, 'WAVE');
+    put(12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 2, true);
+    view.setUint32(24, sr, true);
+    view.setUint32(28, sr * 4, true);
+    view.setUint16(32, 4, true);
+    view.setUint16(34, 16, true);
+    put(36, 'data');
+    view.setUint32(40, frames * 4, true);
+    var off = header;
+    for (var n = 0; n < frames; n++) {
+      var l = Math.max(-1, Math.min(1, L[n]));
+      var r = Math.max(-1, Math.min(1, R[n]));
+      view.setInt16(off, l < 0 ? l * 32768 : l * 32767, true);
+      view.setInt16(off + 2, r < 0 ? r * 32768 : r * 32767, true);
+      off += 4;
+    }
+
+    var bytes = new Uint8Array(buf);
+    var out = '';
+    var step = 8192 * 3; // a multiple of 3, so the base64 chunks join cleanly
+    for (var p = 0; p < bytes.length; p += step) {
+      var end = Math.min(p + step, bytes.length);
+      var chunk = '';
+      for (var q = p; q < end; q++) chunk += String.fromCharCode(bytes[q]);
+      out += btoa(chunk);
+    }
+    return { rate: sr, frames: frames, b64: out };
+  }
+
+  pcm = makeQueue();
+  boot();
 })();
 </script>
 </body>
