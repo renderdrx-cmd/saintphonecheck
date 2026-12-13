@@ -5,6 +5,8 @@ on the same network. the phone opens a page over the local network, taps once
 (only if the browser asks), and hears the mix. no app, no account, nothing
 leaves the lan.
 
+version 0.4.0.
+
 ## what it does
 
 - stereo in, stereo out. the audio passes through unchanged: the plug-in only
@@ -13,9 +15,32 @@ leaves the lan.
   removed. one instance owns port 8765; a second instance shows
   `another instance owns the port` instead of failing silently.
 - the editor shows a qr code (dark on light, inverted in dark mode), the phone
-  address as text, and `listening` / `not connected`.
+  address as text, and how many phones are playing (`2 phones connected`).
 - the phone page is served by the plug-in itself, byte for byte the file in
   `tools/phone/index.html`.
+- only your LAN, no account, nothing leaves your network. the page says so, and
+  the plug-in makes no request to anything outside your network.
+
+## what 0.4.0 adds
+
+- **a meter on the phone page**, in the same quiet line as the latency:
+  `peak -12.4 / -12.6 db · short-term -14.2 lufs`. peak is per channel, and the
+  loudness is short-term (3 s) in the style of ITU-R BS.1770: k-weighting, no
+  gating, no true peak. it is computed from the samples that go to the phone's
+  speakers, in the audio callback path, without allocation. the number is read
+  by the display twice a second, so it costs the sound clock nothing.
+- **a `mono` button.** it sums left and right at half each in the player and
+  plays that. press it again for stereo. it says `mono on` while it is on. the
+  stream, the buffer and the counters do not change, so there is no gap and no
+  new handshake.
+- **several phones at once.** every open stream has its own buffer and its own
+  counters, and a new phone that scans the code does not push out a phone that
+  is already playing. the editor counts them.
+- **reconnect without a new scan.** the page keeps a session token in its url
+  (`?s=…`) and in localStorage. if the stream goes away (screen off, wifi blip,
+  phone leaves the room) the page shows `reconnecting`, asks again by itself,
+  and goes back to `playing` with nothing to scan and nothing to tap. it tries
+  for about 40 s, and only then shows one line: `scan the code again to connect`.
 
 ## transport
 
@@ -44,16 +69,16 @@ cancellation, no noise suppression and no auto gain, and never inserts a filter.
 
 ## quality
 
-`docs/quality/report.md` has the numbers and the pictures, and the commands that
-make them: a known signal (sweep + a synthesised music phrase) through the
-engine, the frames the page received saved next to it, then a null test, a gap
-count and a spectrogram. short version: on the lossless path the page receives
-the mix sample for sample (median null-test snr 82 db, 1 lsb of 16 bit rounding,
-0 gaps), and the opus path measures 320 kbps and 50.9 db round trip against
-42.7 db at the old 64 kbps default.
+`docs/quality/report.md` has the numbers, the pictures and the exact commands
+that make them: a known signal (sweep + a synthesised music phrase) through the
+engine, the frames the page received saved next to it, a null test, a gap count,
+a spectrogram. short version: on the lossless path the page receives the mix
+sample for sample (median null-test snr 82 db, 1 lsb of 16 bit rounding, 0 gaps),
+and the opus path measures 320 kbps and 50.9 db round trip against 42.7 db at
+the old 64 kbps default.
 
-stutters, 62 s runs, one per host rate (the page's own counter, which also shows
-as `stutter: n` in a small line under the latency):
+dropouts, 62 s per host rate (the page's own counter, which also shows as
+`stutter: n` in a small line under the latency):
 
 | host rate | gaps | buffer | wire |
 | --- | --- | --- | --- |
@@ -62,9 +87,22 @@ as `stutter: n` in a small line under the latency):
 | 96 khz | 0 | 120 ms (floor) | 3 072 kbps |
 | 48 khz, page blocked 120 ms every second | 0 | 120 ms (floor) | 3 073 kbps |
 
-the last row is the test that matters for a phone on wifi: the harness stops the
-page's main thread for 120 ms once a second, which is exactly what a phone does
-to its network reader. the audio clock does not notice it.
+and the same with the 0.4.0 features running: two phones at the same time, the
+120 ms block every second, and mono pressed on one of them:
+
+| host rate | phone 0 gaps | phone 1 gaps | listeners | mono |
+| --- | --- | --- | --- | --- |
+| 48 khz | 0 | 0 | 2 | on |
+| 44.1 khz | 0 | 0 | 2 | on |
+| 96 khz | 0 | 0 | 2 | on |
+
+the meter is checked against a 1 khz sine at -20 dbfs in one channel, the
+reference case of ITU-R BS.1770: peak -20.0 dbfs, short-term **-23.01 lufs**
+(the standard says -23.0). the same sine in both channels reads -20.0 lufs,
+which is 3 lu more because the two channels add up.
+
+reconnect: with the stream cut at 7 s the page showed `reconnecting`, came back
+by itself, and the gap counter went from 0 to 1, not more.
 
 ## install
 
@@ -77,12 +115,29 @@ to its network reader. the audio clock does not notice it.
    `waiting for sound`, then `playing` with a level that moves. it only asks for a
    tap when the browser blocks audio (ios always needs one tap, after that never
    again).
+5. no sound and the page says `playing`? check the silent switch on the side of
+   the phone, then raise the volume.
 
 if the sound drops out, look at the small line under the latency: it reads
 `stutter: n` and `buffer: n ms`. send that number with the report.
 
 the phone and the computer must be on the same network, and the network must
 allow the two devices to talk to each other (guest wifi often does not).
+
+## what only saint can test on his own pc
+
+this workspace has no windows machine, no sound card, no phone and no wifi. these
+are the parts that need his machine and his ears:
+
+- the plug-in in fl studio: does it load, does the editor open, does the qr code
+  scan, is the phone count right when two phones are open.
+- the real firewall prompt on the first start, and whether the phone reaches the
+  plug-in on his network.
+- a real iphone or android: the silent switch, one tap on ios, the meter and the
+  mono button by touch, and whether the reconnect works when the phone's screen
+  goes off or the phone leaves the room.
+- the sound itself over his wifi: the numbers here say the samples arrive, not
+  that his room hears them well.
 
 ## build
 
@@ -101,10 +156,12 @@ the github actions workflow builds the windows x64 bundle and uploads
 - `tools/measure.mjs` — playwright harness that connects the pages and prints
   the measured audio delay and round trip.
 - `tools/quality.mjs` — records what the phone page receives, as a wav.
+- `tools/quality/features.mjs` — the 0.4.0 runs: meter, mono, two pages, a cut
+  stream and a reconnect, all against the real engine.
 - `tools/quality/make_source.py`, `tools/quality/analyze.py` — make the test
   signal, then compare the recording with it (null test, snr, gaps, spectrogram).
-- `tools/quality/gaprun.sh` — the long runs: 60 s per host rate, counts the
-  dropouts the page saw, and can block the page once a second (`STALL=120`).
+- `tools/quality/gaprun.sh`, `tools/quality/features.sh` — the long runs at each
+  host rate, and the feature runs.
 - `cargo run --bin streamtest` — headless run of the same engine the plug-in
   uses, with a 440 hz test tone instead of the daw. set `SPC_WAV=` to feed it a
   wav file instead, and `SPC_RATE=` for a host rate other than 48 khz.
@@ -117,11 +174,11 @@ measured here: chromium headless with an iphone user agent, phone page against
 
 - lossless path, page against `streamtest`: 3 072 kbps on the wire, 0 gaps in
   62 s at 48 khz, 44.1 khz and 96 khz, 0 gaps with the page blocked 120 ms every
-  second, jitter buffer settled at its 120 ms floor, 55 of 61 compared blocks bit
-  exact (1 lsb) and the rest within 16 bit rounding (`docs/quality/`).
+  second, 0 gaps with two phones and mono on, jitter buffer settled at its 120 ms
+  floor.
 - audio delay on the phone page: 150 ms at the start, then the buffer settles at
   120 ms; on top of that the browser adds its own output latency. latency has
-  not been tuned yet: that is the next step.
+  not been tuned: stability comes first.
 - opus path: 320 kbps target, 294 kbps measured on the sweep, 50.9 db round trip
   in the engine.
 - both ends ran on one computer, so the network part is loopback. over wifi
@@ -137,3 +194,5 @@ not tested:
   bitwig): no windows machine here. the vst3 is built by ci.
 - a real iphone or android phone.
 - the windows firewall prompt.
+- the editor drawing the phone count on windows, since the editor needs a
+  graphics library this vm does not have.

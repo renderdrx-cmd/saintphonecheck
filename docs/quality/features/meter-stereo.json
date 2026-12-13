@@ -1,0 +1,27 @@
+{
+  "path": "lossless",
+  "seconds": 12.04,
+  "stallMs": 0,
+  "monoAt": 0,
+  "offlineAt": 0,
+  "offlineFor": 0,
+  "phones": [
+    {
+      "index": 0,
+      "state": "playing",
+      "states": ["playing"],
+      "mono": false,
+      "session": "pmxl2tg3oupiit2",
+      "reconnecting": false,
+      "reconnects": 0,
+      "help": false,
+      "gaps": 0,
+      "stutters": 0,
+      "overruns": 0,
+      "bufferMs": 150,
+      "meter": { "peakLdb": -20, "peakRdb": -20, "lufs": -20 },
+      "meterSamples": 10,
+      "text": "latency: 229 ms audio | — ms rtt"
+    }
+  ]
+}

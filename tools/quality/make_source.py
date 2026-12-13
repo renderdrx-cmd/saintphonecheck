@@ -6,7 +6,8 @@ bass, hats). Deterministic, 48 kHz, stereo, 16 bit. Not a commercial
 recording: it is synthesised so the source is known exactly.
 
 SPC_SECONDS=60 repeats the 6 s pattern into source-60s.wav, for the long gap
-runs. SPC_DIR writes the file somewhere else.
+runs. SPC_DIR writes the file somewhere else. SPC_SIGNAL=sine-left writes the
+itu-r bs.1770 reference: a 1 khz sine at -20 dbfs in one channel.
 """
 
 import math
@@ -80,6 +81,27 @@ def main():
         times = int(math.ceil(want / TOTAL))
         mono = np.tile(mono, times)[: int(want * RATE)]
         name = f"source-{int(round(want))}s.wav"
+
+    # SPC_SIGNAL=sine-left: the itu-r bs.1770 reference. a 1 khz sine at
+    # -20 dbfs in ONE channel reads -23.0 lufs; the same sine in both channels
+    # reads 3 lu more (-20.0), because the two channels add up.
+    signal = os.environ.get("SPC_SIGNAL")
+    if signal in ("sine", "sine-left"):
+        seconds = want if want > 0 else 10.0
+        n = int(seconds * RATE)
+        t = np.arange(n) / RATE
+        tone = 0.1 * np.sin(2 * math.pi * 1000.0 * t)
+        right = tone if signal == "sine" else np.zeros(n)
+        pcm = np.clip(np.stack([tone, right], axis=1) * 32768.0, -32768, 32767).astype("<i2")
+        suffix = "" if signal == "sine" else "-left"
+        path = os.path.join(out_dir, f"sine{suffix}-{int(round(seconds))}s.wav")
+        with wave.open(path, "wb") as w:
+            w.setnchannels(2)
+            w.setsampwidth(2)
+            w.setframerate(RATE)
+            w.writeframes(pcm.tobytes())
+        print(f"{path}  {len(pcm) / RATE:.1f} s  {RATE} hz  1 khz at -20 dbfs  {signal}")
+        return
 
     left = mono
     right = np.roll(mono, 0) * 0.97  # almost the same, a little wider

@@ -1,0 +1,46 @@
+{
+  "listeners": 2,
+  "phonesReported": 2,
+  "path": "lossless",
+  "seconds": 25.25,
+  "stallMs": 120,
+  "monoAt": 8,
+  "offlineAt": 0,
+  "offlineFor": 0,
+  "phones": [
+    {
+      "index": 0,
+      "state": "playing",
+      "states": ["playing"],
+      "mono": true,
+      "session": "pmxl33toy9tdlpp",
+      "reconnecting": false,
+      "reconnects": 0,
+      "help": false,
+      "gaps": 0,
+      "stutters": 0,
+      "overruns": 0,
+      "bufferMs": 120,
+      "meter": { "peakLdb": -7.91, "peakRdb": -7.91, "lufs": -5.92 },
+      "meterSamples": 20,
+      "text": "latency: 177 ms audio · — ms rtt"
+    },
+    {
+      "index": 1,
+      "state": "playing",
+      "states": ["playing"],
+      "mono": false,
+      "session": "pmxl33tq5ez8grc",
+      "reconnecting": false,
+      "reconnects": 0,
+      "help": false,
+      "gaps": 0,
+      "stutters": 0,
+      "overruns": 0,
+      "bufferMs": 120,
+      "meter": { "peakLdb": -8.04, "peakRdb": -8.31, "lufs": -5.92 },
+      "meterSamples": 20,
+      "text": "latency: 161 ms audio · — ms rtt"
+    }
+  ]
+}
