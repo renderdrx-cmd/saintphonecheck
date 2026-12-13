@@ -3,14 +3,14 @@
 //! Plain http, plain std threads, no dependencies.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::state::{PhoneLink, Shared, Signal};
+use crate::state::{PcmSink, PhoneLink, Shared, Signal};
 
 /// The phone page, byte for byte the file in tools/phone/index.html.
 pub static PAGE: &[u8] = include_bytes!("../tools/phone/index.html");
@@ -18,8 +18,8 @@ pub static PAGE: &[u8] = include_bytes!("../tools/phone/index.html");
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// The wait a client may take before a write is given up. A phone that stops
-/// reading must not pin its connection thread.
-const WRITE_TIMEOUT: Duration = Duration::from_millis(500);
+/// reading must not pin its connection thread, and its queue has to go with it.
+const WRITE_TIMEOUT: Duration = Duration::from_millis(300);
 
 pub fn serve(
     listener: TcpListener,
@@ -172,6 +172,13 @@ fn handle(mut stream: TcpStream, tx: UnboundedSender<Signal>, shared: Arc<Shared
         ("GET", "/api/info") => {
             let address = shared.address.lock().unwrap().clone();
             let lossless = shared.lossless.load(Ordering::Relaxed);
+            let (listeners, held) = match shared.pcm_clients.lock() {
+                Ok(clients) => (
+                    clients.len(),
+                    clients.iter().map(|(_, sink)| sink.frames()).sum::<u64>(),
+                ),
+                Err(_) => (0, 0),
+            };
             reply_json(
                 &mut stream,
                 200,
@@ -179,10 +186,13 @@ fn handle(mut stream: TcpStream, tx: UnboundedSender<Signal>, shared: Arc<Shared
                     "phone": address,
                     "peer": true,
                     "path": if lossless { "lossless" } else { "opus" },
-                    "listeners": shared.pcm_clients.lock().unwrap().len(),
+                    "listeners": listeners,
                     // frames of the 48 khz stream captured so far: the page
                     // measures the real delay with it
                     "pos": shared.pcm_pos.load(Ordering::Relaxed),
+                    // frames held for the listeners right now: the harness uses
+                    // it to show that a stalled page holds no backlog
+                    "held": held,
                 }),
             );
         }
@@ -197,36 +207,56 @@ fn handle(mut stream: TcpStream, tx: UnboundedSender<Signal>, shared: Arc<Shared
 /// can read it at the same time; each gets its own queue.
 fn pcm(mut stream: TcpStream, shared: &Arc<Shared>) {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    // one second of slack: a phone that pauses for a moment must not lose a
-    // chunk. the page reads this body in its own loop and never waits, and the
-    // jitter buffer in front of the audio clock covers what is left.
-    let (tx, rx) = std::sync::mpsc::sync_channel::<bytes::Bytes>(512);
-    shared.pcm_clients.lock().unwrap().push((id, tx));
+    // one bounded ring per listener: 40 ms of the newest audio. a page that
+    // reloads, stalls or is hidden loses the oldest frames at once, so nothing
+    // this server holds can turn into seconds of delay.
+    let sink = PcmSink::new();
+    shared.pcm_clients.lock().unwrap().push((id, sink.clone()));
 
     let head = "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncache-control: no-store\r\nconnection: close\r\n\r\n";
     if stream.write_all(head.as_bytes()).is_err() {
+        sink.close();
         shared.pcm_clients.lock().unwrap().retain(|(cid, _)| *cid != id);
         return;
     }
     let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+    // 1 ms, so a peek tells at once whether the page closed the socket
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1)));
 
     loop {
         if shared.stopped() {
             break;
         }
+        // the page closed the socket (a reload, a closed tab): free its queue at
+        // once, not after a write times out. nothing is ever sent on this body,
+        // so a readable socket means the other end is gone.
+        let mut probe = [0u8; 1];
+        match stream.peek(&mut probe) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(_) => break,
+        }
         // a short wait, so a stop is seen at once even when no audio flows
-        match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(chunk) => {
+        match sink.take(Duration::from_millis(100)) {
+            Some(chunk) => {
                 if stream.write_all(&chunk).is_err() {
                     break;
                 }
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            None => {
+                if sink.is_closed() {
+                    break;
+                }
+            }
         }
     }
 
+    sink.close();
     shared.pcm_clients.lock().unwrap().retain(|(cid, _)| *cid != id);
+    let _ = stream.shutdown(Shutdown::Both);
 }
 
 /// The page itself may load without the token: it is a static file and has no
