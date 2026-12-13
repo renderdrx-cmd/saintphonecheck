@@ -1,9 +1,13 @@
 #!/bin/bash
-# The 0.4.0 feature runs: meter, mono, two phones, reconnect.
+# The feature runs: meter, mono, two phones, reconnect, and the buffer floors.
 #
 #   tools/quality/features.sh            # all phases
 #   PHASE=meter tools/quality/features.sh
 #   PHASE=rates PHASE_RATE=44100 tools/quality/features.sh
+#   PHASE=hard FLOOR=60 tools/quality/features.sh   # 200 ms block, floor 60 ms
+#
+# FLOOR asks the page for a lower buffer floor than its default; leave it out
+# to test the default the plug-in ships with.
 #
 # Needs streamtest, playwright in PLAYWRIGHT_DIR, and the sources:
 #   SPC_SECONDS=60 python3 tools/quality/make_source.py
@@ -21,6 +25,7 @@ SINE=${SINE:-/tmp/sine-left-10s.wav}
 OUT=${OUT:-/tmp/features}
 PHASE=${PHASE:-all}
 RATES=${PHASE_RATE:-"48000 44100 96000"}
+FLOOR=${FLOOR:-}
 
 mkdir -p "$OUT"
 cp tools/quality/features.mjs "$PLAYWRIGHT_DIR/features.mjs" || exit 1
@@ -51,6 +56,10 @@ print(f"  seconds {d['seconds']}  stall {d['stallMs']}  monoAt {d['monoAt']}  of
 for p in d['phones']:
     print(f"  phone {p['index']}: state {p['state']}  gaps {p['gaps']} (stutters {p['stutters']}, overruns {p['overruns']})"
           f"  buffer {p['bufferMs']} ms  mono {p['mono']}  reconnects {p['reconnects']}  help {p['help']}")
+    d = p.get('delay') or {}
+    print(f"    floor {p.get('floorMs')} ms  queued {d.get('queuedMs')} ms  buffer {d.get('bufferMs')} ms"
+          f"  device {d.get('deviceMs')} ms (base {d.get('baseMs')}, out {d.get('outputMs')})"
+          f"  wire {d.get('wireMs')} ms  total {d.get('totalMs')} ms")
     print(f"    meter peak {p['meter']['peakLdb']} / {p['meter']['peakRdb']} db  short-term {p['meter']['lufs']} lufs  ({p['meterSamples']} samples)")
     print(f"    states seen: {', '.join(p['states'])}")
 PY
@@ -60,6 +69,14 @@ PY
 if [ "$PHASE" = "all" ] || [ "$PHASE" = "rates" ]; then
   for rate in $RATES; do
     run "feat-$rate" "$SOURCE" "$rate" PAGES=2 STALL=120 SECONDS=25 MONO_AT=8
+  done
+fi
+
+# the harder case: 200 ms of blocked main thread every second, which is what a
+# phone on a busy wifi does when it knows nothing about the page
+if [ "$PHASE" = "all" ] || [ "$PHASE" = "hard" ]; then
+  for rate in $RATES; do
+    run "hard-$rate${FLOOR:+-floor$FLOOR}" "$SOURCE" "$rate" PAGES=2 STALL=200 SECONDS=25 MONO_AT=8
   done
 fi
 

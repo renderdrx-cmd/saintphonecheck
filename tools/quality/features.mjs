@@ -1,9 +1,10 @@
-// Feature check for 0.4.0: the meter, the mono button, two phones at once and
-// a reconnect after the stream is cut.
+// Feature check: the meter, the mono button, two phones at once, a reconnect
+// after the stream is cut, and the delay behind it all.
 //
 // One or more pages against the real engine, headless:
 //
 //   PAGES=2 STALL=120 MONO_AT=8 SECONDS=25 node tools/quality/features.mjs
+//   PAGES=2 STALL=200 MONO_AT=8 FLOOR=60 node tools/quality/features.mjs
 //   OFFLINE_AT=7 OFFLINE_FOR=4 SECONDS=22 node tools/quality/features.mjs
 //   SOURCE=sine node tools/quality/features.mjs        # reads the meter numbers
 //
@@ -22,6 +23,7 @@ const MONO_AT = Number(process.env.MONO_AT || 0);
 const OFFLINE_AT = Number(process.env.OFFLINE_AT || 0);
 const OFFLINE_FOR = Number(process.env.OFFLINE_FOR || 3);
 const WANT = process.env.PATH || '';
+const FLOOR = process.env.FLOOR || ''; // ask the page for another buffer floor
 const IPHONE_UA =
   'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1';
 
@@ -50,7 +52,10 @@ for (let i = 0; i < PAGES; i++) {
   const log = [];
   page.on('console', (m) => log.push('phone' + i + ': ' + m.text()));
   page.on('pageerror', (e) => log.push('phone' + i + ' error: ' + e.message));
-  await page.goto(BASE + '/' + (WANT ? '?path=' + WANT : ''));
+  const query = [];
+  if (WANT) query.push('path=' + WANT);
+  if (FLOOR) query.push('floor=' + FLOOR);
+  await page.goto(BASE + '/' + (query.length ? '?' + query.join('&') : ''));
   phones.push({ context, page, log });
 }
 
@@ -78,6 +83,7 @@ if (!started) {
 
 const states = phones.map(() => new Set());
 const meters = phones.map(() => []);
+const buffers = phones.map(() => []);
 const t0 = Date.now();
 let stalled = false;
 let monoDone = false;
@@ -130,6 +136,7 @@ while ((Date.now() - t0) / 1000 < SECONDS) {
     if (!m) return;
     states[i].add(m.state);
     if (m.meter) meters[i].push(m.meter);
+    if (m.pcm) buffers[i].push(m.pcm.targetMs);
   });
   await sleep(500);
 }
@@ -153,6 +160,7 @@ const report = {
   path: final[0] && final[0].path,
   seconds: +((Date.now() - t0) / 1000).toFixed(2),
   stallMs: STALL,
+  floorAsked: FLOOR || null,
   monoAt: MONO_AT,
   offlineAt: OFFLINE_AT,
   offlineFor: OFFLINE_AT > 0 ? OFFLINE_FOR : 0,
@@ -180,6 +188,11 @@ const report = {
       stutters: m && m.pcm ? m.pcm.stutters : null,
       overruns: m && m.pcm ? m.pcm.overruns : null,
       bufferMs: m && m.pcm ? m.pcm.targetMs : null,
+      floorMs: m && m.pcm ? m.pcm.floorMs : null,
+      delay: m && m.delay ? m.delay : null,
+      bufferSettled: buffers[i].length
+        ? buffers[i][buffers[i].length - 1]
+        : null,
       meter: { peakLdb: med(peakL), peakRdb: med(peakR), lufs: med(lufs) },
       meterSamples: lufs.length,
       text: m && m.text,
