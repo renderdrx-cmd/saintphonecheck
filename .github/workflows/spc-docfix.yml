@@ -1,0 +1,22 @@
+name: fix the report count
+
+# one-off: the 0.5.3 section says 3 broken, the audit lists 2 (one rare).
+on: workflow_dispatch
+
+permissions:
+  contents: write
+
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: fix and push
+        run: |
+          set -euo pipefail
+          sed -i 's/2 unsafe, 3 broken (one/2 unsafe, 2 broken (one/' docs/quality/report.md
+          git diff --stat
+          git config user.name saintphonecheck
+          git config user.email cloud@freebuff.local
+          git commit -am 'docs: two broken, not three, in the 0.5.3 report' -m '' -m '🤖 Generated with Codebuff' -m 'Co-Authored-By: Codebuff <noreply@codebuff.com>'
+          git push origin HEAD:main
