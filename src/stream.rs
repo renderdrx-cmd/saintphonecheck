@@ -270,15 +270,17 @@ async fn pump(shared: Arc<Shared>, mut rx: UnboundedReceiver<Signal>, consumer: 
             shared
                 .pcm_sent
                 .fetch_add(frames_out * 8, Ordering::Relaxed);
+            // every listener has a ring that holds 40 ms at most and drops the
+            // oldest first, so this thread never waits and no page can be handed
+            // a backlog, not after a reload and not after a stalled socket
             let mut clients = shared.pcm_clients.lock().unwrap();
-            clients.retain(|(_, sender)| match sender.try_send(chunk.clone()) {
-                Ok(()) => true,
-                Err(std::sync::mpsc::TrySendError::Full(_)) => {
-                    shared.pcm_dropped.fetch_add(1, Ordering::Relaxed);
-                    true
+            clients.retain(|(_, sink)| !sink.is_closed());
+            for (_, sink) in clients.iter() {
+                let lost = sink.push(chunk.clone(), frames_out as u32);
+                if lost > 0 {
+                    shared.pcm_dropped.fetch_add(lost, Ordering::Relaxed);
                 }
-                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
-            });
+            }
         }
         pcm_pos += frames_out;
 
