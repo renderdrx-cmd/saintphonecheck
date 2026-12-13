@@ -5,7 +5,7 @@ the stereo mix of the daw to a phone on the same network. the phone opens a page
 over the local network, taps once (only if the browser asks), and hears the mix.
 no app, no account, nothing leaves the lan.
 
-version 0.6.0.
+version 0.6.1.
 
 ## what it does
 
@@ -20,6 +20,43 @@ version 0.6.0.
   `tools/phone/index.html`.
 - only your LAN, no account, nothing leaves your network. the page says so, and
   the plug-in makes no request to anything outside your network.
+
+## what 0.6.1 fixes
+
+- **removing the plug-in no longer closes the host.** the old stop waited for
+  the streaming thread with no limit, while the http thread and one thread per
+  phone kept running. when that wait was long the host unloaded the dll, and
+  code that was no longer in memory ran. the stop is bounded now: the flag is
+  set, every client socket is shut down (a thread blocked in a read or a write
+  wakes at once), the pcm queues are dropped (a writer waiting for the next
+  chunk wakes too), the listener dies with its accept loop, `pump` returns on the
+  flag and on a closed channel, and the drop waits at most **250 ms** for the two
+  threads and for the open connections. a thread that is late is reported in one
+  line and left behind, never waited for. the check: five rounds with a phone
+  reading the stream and a second client stopped halfway through a request line,
+  worst stop **2.2 ms**, 0 connection threads left in every round.
+- **the peak and the lufs readouts are gone from the phone page.** the numbers
+  saint did not want are removed. the level bar is unchanged and reads the same
+  samples. the format, the sample rate, the kbps, the buffer, the rtt and the
+  latency line stay, and so do the mono button and the status line (`playing`,
+  `waiting for sound`, `reconnecting`). the peak and lufs figures in the older
+  sections below are from 0.4.0 to 0.6.0.
+- **a page that cannot start no longer looks like it is playing.** the page said
+  `playing` as soon as the stream body answered, without checking that the audio
+  clock runs. a browser that kept its context suspended showed `playing` with no
+  sound, no level and no hint — only a reload helped, sometimes the third. now
+  the clock is resumed after the first frame, the player is built with a real
+  input channel count and a silent source so every browser drives it, one tap
+  anywhere on the page resumes the context until it runs, and a watchdog shows
+  `tap to start` and `no sound? tap to start` when frames arrive but the clock
+  has not taken one within a second.
+- **keep screen on.** a small control under the mono button, off by default. it
+  asks for `navigator.wakeLock.request('screen')` where the page has a secure
+  context, and falls back to a muted, looping two second video, which is what
+  keeps a phone awake on a plain http lan page. the button shows the state
+  (`keep screen on: on`), the lock is taken again when the page comes back to the
+  front, and the lock and the video are released when the page is closed. the
+  layout is otherwise unchanged.
 
 ## what 0.6.0 adds
 
@@ -183,8 +220,9 @@ and the same with the 0.4.0 features running: two phones at the same time, the
 | 44.1 khz | 0 | 0 | 2 | on |
 | 96 khz | 0 | 0 | 2 | on |
 
-the meter is checked against a 1 khz sine at -20 dbfs in one channel, the
-reference case of ITU-R BS.1770: peak -20.0 dbfs, short-term **-23.01 lufs**
+the meter (0.4.0 to 0.6.0, gone in 0.6.1) was checked against a 1 khz sine at
+-20 dbfs in one channel, the reference case of ITU-R BS.1770: peak -20.0 dbfs,
+short-term **-23.01 lufs**
 (the standard says -23.0). the same sine in both channels reads -20.0 lufs,
 which is 3 lu more because the two channels add up.
 
@@ -236,7 +274,7 @@ path does not use this buffer at all.
 
 ## install on macos
 
-1. unzip `saintphonecheck-0.6.0-macos.zip`.
+1. unzip `saintphonecheck-0.6.1-macos.zip`.
 2. copy `saintphonecheck.vst3` into `~/Library/Audio/Plug-Ins/VST3/` for your own
    user, or into `/Library/Audio/Plug-Ins/VST3/` to install it for every user on
    the mac (that one asks for an admin password). in the finder, `go` → `go to
@@ -274,11 +312,17 @@ wifi. these are the parts that need his machines and his ears:
 - the plug-in in fl studio on macos, on apple silicon and on intel: does the
   vst3 show up after a rescan, does it load, does the editor open, does the qr
   code scan, and does the phone reach the plug-in through the mac firewall.
+- removing the plug-in from a mixer slot in fl studio on windows and on macos:
+  the host must stay open, also when a phone is playing at that moment.
+- the first load on a real iphone and android: does the page start without a
+  tap, and does it show `tap to start` when the browser blocks the sound.
+- `keep screen on` on a real phone: does the screen stay awake for a long
+  session, and does it come back after the page was hidden and shown again.
 - the real firewall prompt on the first start, and whether the phone reaches the
   plug-in on his network.
-- a real iphone or android: the silent switch, one tap on ios, the meter and the
-  mono button by touch, and whether the reconnect works when the phone's screen
-  goes off or the phone leaves the room.
+- a real iphone or android: the silent switch, one tap on ios, the mono button
+  by touch, and whether the reconnect works when the phone's screen goes off or
+  the phone leaves the room.
 - the delay in his own room now that the buffer is 60 ms: the numbers here say
   the samples arrive, not how quick it feels to him on his keyboard.
 
@@ -308,7 +352,7 @@ the release assets are `saintphonecheck-<version>-windows-x64.zip` and
 - `tools/measure.mjs` — playwright harness that connects the pages and prints
   the measured audio delay and round trip.
 - `tools/quality.mjs` — records what the phone page receives, as a wav.
-- `tools/quality/features.mjs` — the feature runs: meter, mono, two pages, a cut
+- `tools/quality/features.mjs` — the feature runs: mono, two pages, a cut
   stream and a reconnect, all against the real engine, plus the delay parts.
 - `tools/quality/make_source.py`, `tools/quality/analyze.py` — make the test
   signal, then compare the recording with it (null test, snr, gaps, spectrogram).
