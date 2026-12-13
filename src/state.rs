@@ -137,4 +137,16 @@ impl Shared {
     pub fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }
+
+    /// How many phones are playing right now. Every open `/pcm` body counts,
+    /// and an opus peer counts as one.
+    pub fn phones(&self) -> usize {
+        let lossless = self.pcm_clients.lock().map(|c| c.len()).unwrap_or(0);
+        let opus = if self.listening.load(Ordering::Relaxed) {
+            1
+        } else {
+            0
+        };
+        lossless + opus
+    }
 }
