@@ -52,11 +52,11 @@ jobs:
           $lines = @(
             "saintphonecheck ${{ env.VERSION }}",
             "",
-            "1. copy the folder saintphonecheck.vst3 into C:\\Program Files\\Common Files\\VST3\\",
+            "1. copy the folder saintphonecheck.vst3 into C:\Program Files\Common Files\VST3\",
             "2. start it in your daw, allow the firewall prompt for private networks",
             "3. open the editor and scan the qr code with the phone on the same wifi; the page says `waiting for sound`, then `playing`. tap `tap to start` only if it asks",
             "",
-            "to remove it: delete saintphonecheck.vst3 from C:\\Program Files\\Common Files\\VST3\\"
+            "to remove it: delete saintphonecheck.vst3 from C:\Program Files\Common Files\VST3\"
           )
           $lines | Set-Content -Encoding utf8 INSTALL.txt
           Compress-Archive -Path "saintphonecheck.vst3", "INSTALL.txt" -DestinationPath "$name.zip" -Force
