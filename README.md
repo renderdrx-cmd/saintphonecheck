@@ -455,11 +455,11 @@ measured here: chromium headless with an iphone user agent, phone page against
   62 s at 48 khz, 44.1 khz and 96 khz, 0 gaps with the page blocked 120 ms every
   second, 0 gaps with two phones and mono on, jitter buffer settled at 60 ms.
 - the delay on the phone page is now measured, not inferred: the page compares
-  the capture position in the stream with the position it is playing, so the wire,
-  the socket, the queue and the browser are all in the number. 200 s of playback
-  showed 98 ms in the middle and 222 ms at worst, and a phone clock 2 % off the
-  stream showed 101 ms, steady. before 0.6.2 the page showed only its own queue
-  and a slow phone clock filled it without limit.
+the capture position in the stream with the position it is playing, so the wire,
+the socket, the queue and the browser are all in the number. 200 s of playback
+showed 98 ms in the middle and 222 ms at worst, and a phone clock 2 % off the
+stream showed 101 ms, steady. before 0.6.2 the page showed only its own queue
+and a slow phone clock filled it without limit.
 - audio delay on the phone page, 0.5.0: 60 ms of buffer at rest, plus about
   42 ms of browser output in this vm, plus the wire. 91–153 ms total measured,
   where 0.4.0 measured 161–232 ms of queue. the floor was found by measurement,
