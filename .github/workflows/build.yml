@@ -8,7 +8,7 @@ on:
 
 env:
   # the release this build feeds; bump it with the tag
-  VERSION: 0.5.3
+  VERSION: 0.6.0
 
 jobs:
   windows-x64:
@@ -52,11 +52,11 @@ jobs:
           $lines = @(
             "saintphonecheck ${{ env.VERSION }}",
             "",
-            "1. copy the folder saintphonecheck.vst3 into C:\Program Files\Common Files\VST3\",
+            "1. copy the folder saintphonecheck.vst3 into C:\\Program Files\\Common Files\\VST3\\",
             "2. start it in your daw, allow the firewall prompt for private networks",
             "3. open the editor and scan the qr code with the phone on the same wifi; the page says `waiting for sound`, then `playing`. tap `tap to start` only if it asks",
             "",
-            "to remove it: delete saintphonecheck.vst3 from C:\Program Files\Common Files\VST3\"
+            "to remove it: delete saintphonecheck.vst3 from C:\\Program Files\\Common Files\\VST3\\"
           )
           $lines | Set-Content -Encoding utf8 INSTALL.txt
           Compress-Archive -Path "saintphonecheck.vst3", "INSTALL.txt" -DestinationPath "$name.zip" -Force
@@ -72,3 +72,147 @@ jobs:
         run: |
           $name = "saintphonecheck-${{ env.VERSION }}-windows-x64"
           gh release upload "v${{ env.VERSION }}" "$name.zip" "$name.zip.sha256" --clobber
+
+  # one universal bundle for apple silicon and intel, built on a mac runner.
+  # nobody here has a mac, so ci is the only place this is compiled.
+  macos-universal:
+    name: macos universal vst3
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      # cargo makes libsaintphonecheck.dylib for both targets; lipo joins them
+      - name: build both architectures
+        run: |
+          cargo build --release --features plugin --target aarch64-apple-darwin
+          cargo build --release --features plugin --target x86_64-apple-darwin
+
+      - name: make the vst3 bundle
+        run: |
+          set -euo pipefail
+          bundle="saintphonecheck.vst3"
+          mkdir -p "$bundle/Contents/MacOS"
+          lipo -create \
+            "target/x86_64-apple-darwin/release/libsaintphonecheck.dylib" \
+            "target/aarch64-apple-darwin/release/libsaintphonecheck.dylib" \
+            -output "$bundle/Contents/MacOS/saintphonecheck"
+          chmod 755 "$bundle/Contents/MacOS/saintphonecheck"
+
+          # steinberg wants the info plist and the pkg info; the executable name
+          # in the plist is the binary in Contents/MacOS, without an extension
+          printf 'BNDL????' > "$bundle/Contents/PkgInfo"
+          cat > "$bundle/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key>
+            <string>English</string>
+            <key>CFBundleExecutable</key>
+            <string>saintphonecheck</string>
+            <key>CFBundleIconFile</key>
+            <string></string>
+            <key>CFBundleIdentifier</key>
+            <string>site.saint.saintphonecheck</string>
+            <key>CFBundleInfoDictionaryVersion</key>
+            <string>6.0</string>
+            <key>CFBundleName</key>
+            <string>saintphonecheck</string>
+            <key>CFBundleDisplayName</key>
+            <string>saintphonecheck</string>
+            <key>CFBundlePackageType</key>
+            <string>BNDL</string>
+            <key>CFBundleSignature</key>
+            <string>????</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VERSION}</string>
+            <key>CFBundleVersion</key>
+            <string>${VERSION}</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>11.0</string>
+            <key>NSHumanReadableCopyright</key>
+            <string></string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          PLIST
+
+          plutil -lint "$bundle/Contents/Info.plist"
+          lipo -archs "$bundle/Contents/MacOS/saintphonecheck"
+          file "$bundle/Contents/MacOS/saintphonecheck"
+
+      # no apple developer account: an ad-hoc signature is enough for macos to
+      # load the dylib, gatekeeper still warns about the download
+      - name: ad-hoc sign the bundle
+        run: |
+          set -euo pipefail
+          codesign --force --sign - --timestamp=none "saintphonecheck.vst3/Contents/MacOS/saintphonecheck"
+          codesign --force --sign - --timestamp=none "saintphonecheck.vst3"
+          codesign --verify --strict --verbose=2 "saintphonecheck.vst3"
+          codesign -dv "saintphonecheck.vst3" 2>&1 | grep -E "Identifier|Signature|TeamIdentifier"
+
+      # the release download: the bundle, the install note and a sha256
+      - name: make the release zip
+        run: |
+          set -euo pipefail
+          name="saintphonecheck-${VERSION}-macos"
+          cat > INSTALL.txt <<TXT
+          saintphonecheck ${VERSION}
+
+          1. copy the folder saintphonecheck.vst3 into ~/Library/Audio/Plug-Ins/VST3/
+             (or into /Library/Audio/Plug-Ins/VST3/ to install it for every user)
+          2. this plug-in has no apple developer signature, only an ad-hoc one. if macos
+             or your daw says it cannot be opened, do one of these once:
+             - in the finder, right-click (or ctrl-click) saintphonecheck.vst3 and pick open
+             - or run: xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/saintphonecheck.vst3
+          3. rescan the vst3 folder in your daw. the plug-in is called saintphonecheck, vendor saint
+          4. load it, allow the incoming connection if macos asks, open the editor and scan the qr
+             code with the phone on the same wifi; the page says \`waiting for sound\`, then \`playing\`
+             tap \`tap to start\` only if it asks
+
+          to remove it: delete saintphonecheck.vst3 from ~/Library/Audio/Plug-Ins/VST3/
+          TXT
+
+          zip -q -r -y "$name.zip" "saintphonecheck.vst3" INSTALL.txt
+          unzip -l "$name.zip"
+
+          # a zip that loses the executable bit or the plist is useless
+          tmp=$(mktemp -d)
+          unzip -q "$name.zip" -d "$tmp"
+          test -x "$tmp/saintphonecheck.vst3/Contents/MacOS/saintphonecheck"
+          plutil -lint "$tmp/saintphonecheck.vst3/Contents/Info.plist"
+          codesign --verify --strict --verbose=2 "$tmp/saintphonecheck.vst3"
+          lipo -archs "$tmp/saintphonecheck.vst3/Contents/MacOS/saintphonecheck"
+          rm -rf "$tmp"
+
+          hash=$(shasum -a 256 "$name.zip" | awk '{print $1}')
+          printf '%s  %s.zip\n' "$hash" "$name" > "$name.zip.sha256"
+          cat "$name.zip.sha256"
+
+      - name: upload the bundle and the zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: saintphonecheck-macos
+          if-no-files-found: error
+          path: |
+            saintphonecheck.vst3
+            saintphonecheck-*-macos.zip
+            saintphonecheck-*-macos.zip.sha256
+
+      - name: attach the release assets
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          name="saintphonecheck-${VERSION}-macos"
+          gh release upload "v${VERSION}" "$name.zip" "$name.zip.sha256" --clobber
