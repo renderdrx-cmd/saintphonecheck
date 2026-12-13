@@ -48,22 +48,34 @@ const SSRC: u32 = 0x5341_4e54; // "SANT"
 const OPUS_BITRATE: i32 = 320_000;
 const OPUS_FMTP: &str = "minptime=10;ptime=20;stereo=1;sprop-stereo=1;maxaveragebitrate=320000;useinbandfec=0;usedtx=0";
 
-pub fn spawn(shared: Arc<Shared>, consumer: Consumer) -> std::thread::JoinHandle<()> {
-    std::thread::Builder::new()
-        .name("spc-stream".into())
-        .spawn(move || run(shared, consumer))
-        .expect("stream thread")
+/// The threads a running engine owns. A handle is `None` when that thread never
+/// started, which happens when the port was already taken.
+pub struct Threads {
+    pub stream: Option<std::thread::JoinHandle<()>>,
+    pub http: Option<std::thread::JoinHandle<()>>,
 }
 
-fn run(shared: Arc<Shared>, consumer: Consumer) {
-    let listener = match TcpListener::bind(("0.0.0.0", PORT)) {
+pub fn spawn(shared: Arc<Shared>, consumer: Consumer) -> Threads {
+    spawn_on(shared, consumer, PORT)
+}
+
+/// Bind `port` (0 asks the system for a free one) and start both threads. The
+/// listener is bound here, so the caller knows at once whether the port was
+/// taken.
+pub(crate) fn spawn_on(shared: Arc<Shared>, consumer: Consumer, port: u16) -> Threads {
+    let listener = match TcpListener::bind(("0.0.0.0", port)) {
         Ok(listener) => listener,
         Err(_) => {
             shared.port_busy.store(true, Ordering::SeqCst);
-            return;
+            return Threads {
+                stream: None,
+                http: None,
+            };
         }
     };
     let _ = listener.set_nonblocking(true);
+    // the port the listener really has: 8765 unless the caller asked for another
+    let port = listener.local_addr().map(|address| address.port()).unwrap_or(port);
 
     // one secret per instance, in the qr code and in the address. without it
     // /pcm and the api answer 403, so a device that never scanned the qr code
@@ -71,21 +83,31 @@ fn run(shared: Arc<Shared>, consumer: Consumer) {
     // request is not free.
     let token = new_token();
     *shared.token.lock().unwrap() = token.clone();
-    let address = format!("http://{}:{}/?s={}", lan_ip(), PORT, token);
+    let address = format!("http://{}:{}/?s={}", lan_ip(), port, token);
     *shared.address.lock().unwrap() = address;
 
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    http::serve(listener, tx, shared.clone());
+    let http = http::serve(listener, tx, shared.clone());
 
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .enable_io()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(_) => return,
-    };
-    runtime.block_on(pump(shared, rx, consumer));
+    let stream = std::thread::Builder::new()
+        .name("spc-stream".into())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .enable_io()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(_) => return,
+            };
+            runtime.block_on(pump(shared, rx, consumer));
+        })
+        .ok();
+
+    Threads {
+        stream,
+        http: Some(http),
+    }
 }
 
 /// The address the phone has to type: the local ip of this computer. A udp
@@ -277,8 +299,9 @@ async fn pump(shared: Arc<Shared>, mut rx: UnboundedReceiver<Signal>, consumer: 
         }
     }
 
+    // bounded: a close that hangs must not keep this thread past the deadline
     if let Some(old) = peer.take() {
-        let _ = old.pc.close().await;
+        let _ = tokio::time::timeout(Duration::from_millis(50), old.pc.close()).await;
     }
 }
 
