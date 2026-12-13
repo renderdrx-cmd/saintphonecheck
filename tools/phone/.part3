@@ -1,0 +1,545 @@
+
+  // ---- opus path: the received webrtc track -------------------------------
+
+  function attach(stream) {
+    window.__stream = stream;
+    if (!graph()) {
+      audioEl = audioEl || document.createElement('audio');
+      audioEl.autoplay = true;
+      audioEl.setAttribute('playsinline', '');
+      audioEl.srcObject = stream;
+      audioEl.style.cssText = 'position:fixed;width:1px;height:1px;opacity:0;pointer-events:none';
+      if (!audioEl.parentNode) document.body.appendChild(audioEl);
+      var p = audioEl.play();
+      if (p && p.catch) p.catch(function () {});
+      playing = canStart();
+      blocked = !playing;
+      render();
+      return;
+    }
+    if (srcNode) { try { srcNode.disconnect(); } catch (e) {} }
+    try {
+      srcNode = ac.createMediaStreamSource(stream);
+      srcNode.connect(master);
+    } catch (e) {
+      srcNode = null;
+    }
+    playing = canStart() && !!srcNode;
+    blocked = !playing;
+    render();
+    if (playing) measure();
+  }
+
+  function fallback(reason) {
+    if (path === 'lossless') {
+      path = 'opus';
+      pcm.startErrors++;
+      pcm.lastError = reason;
+      label();
+      if (pcmNode) { try { pcmNode.disconnect(); } catch (e) {} pcmNode = null; }
+      join();
+    }
+  }
+
+  // ---- level --------------------------------------------------------------
+
+  var levelBuf = null;
+  function level() {
+    if (!analyser) return 0;
+    if (!levelBuf) levelBuf = new Uint8Array(analyser.fftSize);
+    analyser.getByteTimeDomainData(levelBuf);
+    var sum = 0;
+    for (var i = 0; i < levelBuf.length; i++) {
+      var v = (levelBuf[i] - 128) / 128;
+      sum += v * v;
+    }
+    return Math.sqrt(sum / levelBuf.length);
+  }
+
+  // ---- latency and stutters -----------------------------------------------
+
+  // what the browser adds after the queue: its own base latency plus the time
+  // the device takes. on a phone that is the part the page cannot remove.
+  function deviceDelay() {
+    if (!ac) return 0;
+    var base = (ac.baseLatency || 0) + (ac.outputLatency || 0);
+    return base * 1000;
+  }
+
+  function outputDelay() {
+    var dev = deviceDelay();
+    if (!ac || typeof ac.getOutputTimestamp !== 'function') return dev;
+    var ts = ac.getOutputTimestamp();
+    if (!ts || !ts.contextTime || !ts.performanceTime) return dev;
+    var now = Math.max(0, (ac.currentTime - ts.contextTime) * 1000);
+    return Math.max(now, dev);
+  }
+
+  // one small plain http request to the plug-in's own server: the whole round
+  // trip is the rtt the page shows, half of it is the wire. read every 5 s in
+  // the display timer, never in the audio clock. it runs on both paths, so the
+  // pcm page has an rtt without a data channel, and the opus page has one
+  // before its first data channel answer.
+  var wireMs = null;    // one way, half of the round trip
+  var linkMs = null;    // the whole round trip, shown as rtt
+  var posNow = null;    // frames the plug-in has captured, from /api/info
+  var heldNow = null;   // frames the server still holds for this page
+  var posAt = 0;        // when that number was read
+  var lastWireAt = 0;
+  var peakMs = 0;       // the worst end-to-end delay of this session
+  var slowTicks = 0;
+  var lastResyncAt = 0;
+
+  function pingWire(now) {
+    if (now - lastWireAt < 700) return;
+    lastWireAt = now;
+    var t0 = performance.now();
+    fetch(withToken('/api/info'), { cache: 'no-store' }).then(function (r) {
+      return r.json();
+    }).then(function (j) {
+      var ms = performance.now() - t0;
+      linkMs = ms;
+      wireMs = ms / 2;
+      if (j && typeof j.pos === 'number') { posNow = j.pos; posAt = performance.now(); }
+      if (j && typeof j.held === 'number') heldNow = j.held;
+    }).catch(function () {
+      // no answer: keep the last number and ask again at once
+      lastWireAt = now - 350;
+    });
+  }
+
+  // the delay a listener really hears: how far the audio being played is
+  // behind the audio the plug-in has captured, plus the wire and the time the
+  // browser needs to reach the speaker. positions, not clocks, so the phone
+  // and the computer never have to agree on a time.
+  function streamDelay() {
+    if (!pcm || !pcm.running) return null;
+    var wire = wireMs == null ? 0 : wireMs;
+    if (posNow != null && pcm.format === 1) {
+      // the last poll is up to a second old: let the sender's clock run on
+      var now = posNow + (performance.now() - posAt) * 0.001 * RATE;
+      var behind = now - pcm.srcNow;
+      if (behind >= 0 && behind < RATE * 120) return Math.round(behind / 48 + outputDelay() + wire);
+    }
+    // the two positions disagree: right after a drop, or with a sender that
+    // runs far faster than the phone can play. the queue is then the only part
+    // the page can see, and it says so instead of saying nothing.
+    return Math.round(pcm.frames / 48 + outputDelay() + wire);
+  }
+
+  // throw the queue away and start the clock again: the next stream begins at
+  // the live edge, not many seconds behind it
+  function flushPcm() {
+    pcm.head = (pcm.head + pcm.frames) & pcm.mask;
+    pcm.frames = 0;
+    pcm.frac = 0;
+    pcm.running = false;
+    pcm.starved = false;
+    pcm.fade = 0;
+    pcm.fadeIn = 0;
+    pcm.firstFrameAt = 0;
+    pcm.seek = true;
+    pcm.chase = false;
+    pcm.chaseOn = false;
+    pcm.calcAt = 0;
+  }
+
+  // a delay this bad means something upstream stalled: a socket that filled
+  // while the phone was busy, for example. a new request starts at the live
+  // edge again, which is the only way to throw that backlog away.
+  function watchDelay(now) {
+    if (path !== 'lossless' || !pcm || !pcm.running) {
+      slowTicks = 0;
+      return;
+    }
+    var total = streamDelay();
+    // a backlog that is not in this page's queue sits in a socket in front of
+    // it, and a live source cannot be drained faster than real time: the only
+    // honest way to cut it is a fresh body, which starts at the live edge
+    var behind = posNow != null && pcm.format === 1
+      ? posNow + (now - posAt) * 0.001 * RATE - pcm.srcNow
+      : null;
+    // three tries a session, twelve seconds apart: if the backlog comes back
+    // every time, the buffer in front of the page is as small as this browser
+    // allows, and cutting the stream again would only chop the sound
+    var upstream = behind != null && behind > 12000 && pcm.frames < pcm.cap &&
+      now - pcm.runAt > 5000 && pcm.ups < 3 && now - pcm.lastUpAt > 12000;
+    if ((total != null && total > RESYNC_MS) || upstream) {
+      slowTicks++;
+      if (slowTicks >= RESYNC_HOLD && now - lastResyncAt > 4000) {
+        slowTicks = 0;
+        lastResyncAt = now;
+        pcm.resyncs++;
+        if (upstream) { pcm.ups++; pcm.lastUpAt = now; }
+        flushPcm();
+        cutStream();
+        render();
+      }
+    } else {
+      slowTicks = 0;
+    }
+  }
+
+  // learn the clock difference from what really happened: over a window of a
+  // few seconds, the frames that arrived against the frames the phone played is
+  // the read speed the queue needs. learned here, on the display timer, and not
+  // in the audio callback, and only from a window with no drop and no jump, so
+  // a skip cannot teach it a wrong speed.
+  function learnClock(now) {
+    if (!pcm) return;
+    if (!pcm.running || pcm.format !== 1) {
+      pcm.calcAt = 0;
+      return;
+    }
+    if (!pcm.calcAt) {
+      pcm.calcAt = now;
+      pcm.calcClock = pcm.clock;
+      pcm.calcBytes = pcm.bytes;
+      pcm.calcDrops = pcm.drops + pcm.starts + pcm.resyncs;
+      return;
+    }
+    if (now - pcm.calcAt < 3000) return;
+    var out = pcm.clock - pcm.calcClock;
+    var arrived = (pcm.bytes - pcm.calcBytes) / 8;
+    var quiet = pcm.drops + pcm.starts + pcm.resyncs === pcm.calcDrops;
+    if (quiet && out > 0 && arrived > 0) {
+      var want = arrived / out;             // stream frames per output frame
+      var rel = want / pcm.nominal - 1;
+      if (rel > MAXC_FAR) rel = MAXC_FAR;
+      else if (rel < -MAXC_FAR) rel = -MAXC_FAR;
+      pcm.bias = pcm.bias * 0.5 + rel * 0.5; // two windows to settle
+    }
+    pcm.calcAt = now;
+    pcm.calcClock = pcm.clock;
+    pcm.calcBytes = pcm.bytes;
+    pcm.calcDrops = pcm.drops + pcm.starts + pcm.resyncs;
+  }
+
+  function fmtMs(v) {
+    return v >= 1000 ? (v / 1000).toFixed(1) + ' s' : v + ' ms';
+  }
+
+  function tick() {
+    var now = performance.now();
+    pingWire(now);
+    if (dc && dc.readyState === 'open' && now - lastPingAt > 500) {
+      lastPingAt = now;
+      pings++;
+      try { dc.send(JSON.stringify({ t: now, n: pings })); } catch (e) {}
+    }
+    // frames arrive but the clock has never taken one: the browser is not
+    // playing. say so, instead of sitting on 'waiting for sound' with no hint.
+    if (path === 'lossless' && pcm && pcm.firstFrameAt && !pcm.running &&
+        !reconnecting && now - pcm.firstFrameAt > 1000) {
+      if (!blocked) {
+        blocked = true;
+        render();
+      }
+      showHelp('no sound? tap to start');
+      if (ac && ac.state !== 'running') ensureRunning();
+    }
+    learnClock(now);
+    watchDelay(now);
+    watchWake(now);
+    measure();
+  }
+
+  function measure() {
+    // the player starts on its own clock; pick that up here, not in the callback
+    if (path === 'lossless' && pcm && pcm.running && !playing) {
+      playing = true;
+      blocked = false;
+      hideHelp();
+      render();
+    }
+    // the data channel gives the opus rtt; the plain http request gives it on
+    // the pcm path, where there is no data channel at all
+    var rtt = rtts.length
+      ? Math.round(Math.min.apply(null, rtts))
+      : (linkMs == null ? null : Math.round(linkMs));
+    var out = outputDelay();
+    var jb = 0;
+    var dec = 0;
+    var bytes = lastBytes;
+
+    if (playing) {
+      var rms = level();
+      fillEl.style.width = Math.min(100, Math.round(Math.sqrt(rms) * 180)) + '%';
+    } else {
+      fillEl.style.width = '0%';
+    }
+
+    if (path === 'lossless') {
+      var total = streamDelay();
+      if (total != null && total > peakMs) peakMs = total;
+      draw(rtt, total);
+      drawStutter();
+      return;
+    }
+
+    if (!pc) { draw(rtt, null); drawStutter(); return; }
+
+    pc.getStats().then(function (report) {
+      report.forEach(function (r) {
+        if (r.type !== 'inbound-rtp') return;
+        if (r.kind !== 'audio' && r.mediaType !== 'audio') return;
+        if (r.jitterBufferEmittedCount) jb = (r.jitterBufferDelay / r.jitterBufferEmittedCount) * 1000;
+        if (r.framesDecoded) dec = (r.totalDecodeTime / r.framesDecoded) * 1000;
+        bytes = r.bytesReceived || 0;
+      });
+      var audio = Math.round(out + jb + dec + (rtt ? rtt / 2 : 0));
+      draw(rtt, audio);
+      drawStutter();
+      if (bytes > lastBytes && bytes > 0) {
+        if (!playing && canStart()) { playing = true; blocked = false; render(); }
+        else if (!playing) { blocked = true; render(); }
+      }
+      lastBytes = bytes;
+    }).catch(function () { draw(rtt, null); });
+  }
+
+  function draw(rtt, audio) {
+    last = { audio: audio, rtt: rtt, wire: wireMs, device: deviceDelay(), peak: peakMs };
+    // only what is known, and no placeholder: the rtt fills in on its own in
+    // the first second, and again right after a reconnect
+    var parts = [];
+    if (audio != null) parts.push(fmtMs(audio));
+    if (peakMs > 0) parts.push('max ' + fmtMs(peakMs));
+    if (rtt != null) parts.push(rtt + ' ms rtt');
+    var text = parts.length ? 'latency: ' + parts.join(' · ') : '';
+    if (text === shown) return;
+    shown = text;
+    latEl.hidden = !text;
+    if (text) latEl.textContent = text;
+  }
+
+  // one small line, so a dropout at the other end of the room has a number
+  function drawStutter() {
+    var count = pcm ? pcm.stutters + pcm.overruns : 0;
+    var queued = pcm ? Math.round(pcm.frames / 48) : 0;
+    var target = pcm ? Math.round(pcm.target / 48) : 0;
+    var text = 'stutter: ' + count + ' · buffer: ' + queued + '/' + target + ' ms';
+    // the cap fired or the stream had to start again: say it, instead of
+    // looking like nothing happened
+    if (pcm && pcm.drops) text += ' · dropped ' + fmtMs(pcm.droppedMs);
+    if (pcm && pcm.resyncs) text += ' · restarted ' + pcm.resyncs;
+    if (text === shownStutter) return;
+    shownStutter = text;
+    stutterEl.hidden = false;
+    stutterEl.textContent = text;
+  }
+
+  function label() {
+    pathEl.hidden = false;
+    pathEl.textContent = path === 'lossless' ? 'lossless pcm 48 khz stereo' : 'opus 320 kbps 48 khz stereo';
+  }
+
+  // ---- signalling (opus path) ---------------------------------------------
+
+  function poll() {
+    (async function loop() {
+      while (sid) {
+        var r;
+        try {
+          var res = await fetch(withToken('/api/poll?sid=' + encodeURIComponent(sid)), { cache: 'no-store' });
+          if (!res.ok) throw new Error('poll ' + res.status);
+          r = await res.json();
+        } catch (e) {
+          await sleep(800);
+          continue;
+        }
+        for (var i = 0; i < r.messages.length; i++) {
+          try { await onMessage(r.messages[i]); } catch (e) {}
+        }
+      }
+    })();
+  }
+
+  async function onMessage(m) {
+    if (!m || !m.type) return;
+    gotM.push(m.type);
+
+    if (m.type === 'offer') {
+      await answer(m.sdp);
+      return;
+    }
+
+    if (m.type === 'candidate') {
+      if (!m.c) return;
+      if (pc && pc.remoteDescription && pc.remoteDescription.type) {
+        pc.addIceCandidate(m.c).catch(function () {});
+      } else {
+        pending.push(m.c);
+      }
+      return;
+    }
+
+    if (m.type === 'peer-left') {
+      closePc();
+      playing = false;
+      render();
+    }
+  }
+
+  function closePc() {
+    if (pc) { try { pc.close(); } catch (e) {} }
+    pc = null;
+    dc = null;
+    lastBytes = 0;
+  }
+
+  function preferOpus(transceivers) {
+    if (!window.RTCPeerConnection || !window.RTCRtpSender || !RTCRtpSender.getCapabilities) return;
+    var caps = RTCRtpSender.getCapabilities('audio');
+    if (!caps || !caps.codecs) return;
+    var opus = caps.codecs.filter(function (c) { return /opus/i.test(c.mimeType); });
+    if (!opus.length) return;
+    transceivers.forEach(function (t) {
+      if (t.setCodecPreferences) { try { t.setCodecPreferences(opus); } catch (e) {} }
+    });
+  }
+
+  async function answer(sdp) {
+    closePc();
+    pending = [];
+
+    pc = new RTCPeerConnection({ iceServers: [], bundlePolicy: 'max-bundle' });
+
+    pc.onicecandidate = function (e) {
+      if (!e.candidate) return;
+      post('/api/send', {
+        sid: sid,
+        msg: { type: 'candidate', c: e.candidate.toJSON ? e.candidate.toJSON() : e.candidate }
+      }).catch(function () {});
+    };
+
+    pc.ondatachannel = function (e) {
+      dc = e.channel;
+      dc.onmessage = function (ev) {
+        var m;
+        try { m = JSON.parse(ev.data); } catch (err) { return; }
+        if (m && typeof m.t === 'number') {
+          rtts.push(performance.now() - m.t);
+          if (rtts.length > 5) rtts.shift();
+        }
+      };
+    };
+
+    pc.ontrack = function (e) {
+      var stream = (e.streams && e.streams[0]) || new MediaStream([e.track]);
+      if (path === 'opus') attach(stream);
+      else window.__stream = stream; // kept for the fallback and the probe
+    };
+
+    pc.onconnectionstatechange = function () {
+      var s = pc.connectionState;
+      if ((s === 'failed' || s === 'disconnected' || s === 'closed') && path === 'opus') {
+        playing = false;
+        render();
+      }
+    };
+
+    preferOpus([pc.addTransceiver('audio', { direction: 'recvonly' })]);
+
+    await pc.setRemoteDescription(sdp);
+
+    for (var i = 0; i < pending.length; i++) {
+      try { await pc.addIceCandidate(pending[i]); } catch (e) {}
+    }
+    pending = [];
+
+    await pc.setLocalDescription(await pc.createAnswer());
+    post('/api/send', { sid: sid, msg: { type: 'answer', sdp: pc.localDescription } });
+
+    try {
+      var rcv = pc.getReceivers()[0];
+      if (rcv) { rcv.jitterBufferTarget = 60; }
+    } catch (e) {}
+
+    if (!meter && playing) meter = setInterval(tick, 700);
+  }
+
+  // ---- boot ---------------------------------------------------------------
+  // the page joins by itself; the tap is only for browsers that will not start
+  // audio without a gesture. one tap, then never again.
+
+  async function boot() {
+    session = sessionToken();
+    publishSession(session);
+    var override = new URLSearchParams(location.search).get('path');
+    try {
+      var info = await (await fetch(withToken('/api/info'), { cache: 'no-store' })).json();
+      path = override === 'opus' ? 'opus' : (info.path === 'opus' ? 'opus' : 'lossless');
+      // the sender's own position, before the first chunk arrives: the page
+      // needs it to tell a fresh start from a socket full of old audio
+      if (typeof info.pos === 'number') {
+        posNow = info.pos;
+        posAt = performance.now();
+      }
+    } catch (e) {
+      path = override === 'opus' ? 'opus' : 'lossless';
+    }
+    label();
+
+    graph();
+    blocked = !!(ac && ac.state !== 'running');
+    if (blocked) gestureOn();
+    render();
+
+    if (!meter) meter = setInterval(tick, 700);
+
+    if (path === 'lossless') startLossless();
+    else join();
+  }
+
+  function join() {
+    if (sid) return;
+    post('/api/join', { role: 'receiver', sid: session }).then(function (j) {
+      sid = j.sid;
+      poll();
+    }).catch(function () {});
+  }
+
+  // ---- this page's token, and the mono button ------------------------------
+  // the token lives in the url and in localStorage, so the same page can ask
+  // for the stream again after a reconnect without a new scan.
+
+  function sessionToken() {
+    var q = new URLSearchParams(location.search).get('s');
+    if (q) { try { localStorage.setItem('spc-session', q); } catch (e) {} return q; }
+    var saved = null;
+    try { saved = localStorage.getItem('spc-session'); } catch (e) {}
+    if (saved) return saved;
+    var t = 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    try { localStorage.setItem('spc-session', t); } catch (e) {}
+    return t;
+  }
+
+  function publishSession(t) {
+    try {
+      var u = new URL(location.href);
+      if (u.searchParams.get('s') !== t) {
+        u.searchParams.set('s', t);
+        history.replaceState(null, '', u.toString());
+      }
+    } catch (e) {}
+  }
+
+  // mono sums the two channels in the player, so nothing else changes: no new
+  // handshake, no new buffer, and the sound never stops for it
+  function setMono(on) {
+    if (!pcm) return;
+    pcm.mono = !!on;
+    // no word for the state, the same shape as the page around it: the label
+    // and the outline get brighter while it is on
+    if (pcm.mono) monoEl.classList.add('on');
+    else monoEl.classList.remove('on');
+    monoEl.setAttribute('aria-pressed', pcm.mono ? 'true' : 'false');
+  }
+
+  monoEl.addEventListener('click', function () {
+    monoEl.blur();
+    setMono(!pcm.mono);
+  });
+
+  window.__setMono = setMono;
