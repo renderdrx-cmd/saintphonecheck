@@ -2,12 +2,16 @@
 //! share. No locks on the audio thread: it only writes into the ring.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::net::{Shutdown, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 /// The one port the plugin owns. A second instance cannot have it.
 pub const PORT: u16 = 8765;
+
+/// Id for one open connection, so shutdown can find it again.
+static NEXT_CONN: AtomicU64 = AtomicU64::new(1);
 
 /// One phone page that is polling for messages.
 pub struct PhoneLink {
@@ -118,6 +122,12 @@ pub struct Shared {
     /// pcm chunks sent to listeners, and chunks dropped because one fell behind
     pub pcm_sent: AtomicU64,
     pub pcm_dropped: AtomicU64,
+    /// every connection that is open right now, with its id. a stop shuts the
+    /// socket down, so a thread that is blocked in a read or a write leaves at
+    /// once instead of waiting for its timeout.
+    sockets: Mutex<Vec<(u64, TcpStream)>>,
+    /// how many connection threads are still running
+    conns: AtomicUsize,
 }
 
 impl Shared {
@@ -136,11 +146,54 @@ impl Shared {
             pcm_clients: Mutex::new(Vec::new()),
             pcm_sent: AtomicU64::new(0),
             pcm_dropped: AtomicU64::new(0),
+            sockets: Mutex::new(Vec::new()),
+            conns: AtomicUsize::new(0),
         })
     }
 
     pub fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
+    }
+
+    /// Register one open connection. Returns the id `close_conn` needs.
+    pub fn open_conn(&self, socket: TcpStream) -> u64 {
+        let id = NEXT_CONN.fetch_add(1, Ordering::SeqCst);
+        self.conns.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut sockets) = self.sockets.lock() {
+            sockets.push((id, socket));
+        }
+        id
+    }
+
+    pub fn close_conn(&self, id: u64) {
+        if let Ok(mut sockets) = self.sockets.lock() {
+            sockets.retain(|(open, _)| *open != id);
+        }
+        self.conns.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// Shut every client socket down in both directions. A thread that sits in
+    /// a blocking read or write wakes up at once with an error and returns, so
+    /// a stop does not have to wait for a read timeout or a stalled phone.
+    pub fn shutdown_conns(&self) {
+        if let Ok(sockets) = self.sockets.lock() {
+            for (_, socket) in sockets.iter() {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+        }
+    }
+
+    /// Drop the pcm queues, so a writer that waits for the next chunk wakes at
+    /// once with `Disconnected` instead of waiting out its timeout.
+    pub fn drop_pcm_clients(&self) {
+        if let Ok(mut clients) = self.pcm_clients.lock() {
+            clients.clear();
+        }
+    }
+
+    /// Connection threads that are still running.
+    pub fn conns(&self) -> usize {
+        self.conns.load(Ordering::SeqCst)
     }
 
     /// How many phones are playing right now. Every open `/pcm` body counts,
