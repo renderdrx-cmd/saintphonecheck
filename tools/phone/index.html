@@ -281,9 +281,20 @@
 
   // ---- lossless path: raw f32 pcm over one plain http body ----------------
   // 48 khz stereo, little endian, no header. a jitter buffer sits between the
-  // network and the audio clock. it starts at 150 ms, grows when the queue gets
-  // thin, shrinks slowly when it does not, and the player never stops: a thin
-  // queue repeats the last block and fades it out, and the clock keeps running.
+  // network and the audio clock. it starts at its floor, grows when the queue
+  // gets thin, shrinks slowly when the line has been calm for a while, and the
+  // player never stops: a thin queue repeats the last block and fades it out,
+  // and the clock keeps running.
+
+  // the floor, in ms: the lowest the queue goes on a calm line. the harness
+  // asks for another one with ?floor=60 to find where the line breaks; the
+  // page itself always uses the default.
+  var floorMs = 60;
+  try {
+    var askFloor = parseInt(new URLSearchParams(location.search).get('floor'), 10);
+    if (askFloor >= 20 && askFloor <= 400) floorMs = askFloor;
+  } catch (e) {}
+  var FLOOR = Math.round(floorMs * 48); // frames: the door is 48 khz
 
   function makeQueue() {
     var size = 1;
@@ -294,9 +305,10 @@
       mask: size - 1,
       head: 0,
       frames: 0,
-      target: 7200,     // 150 ms at 48 khz
-      floor: 5760,      // 120 ms
-      ceil: 19200,      // 400 ms
+      target: FLOOR,    // it starts at the floor and grows from there
+      floor: FLOOR,     // 60 ms by default: measured, see docs/quality
+      ceil: 19200,      // 400 ms: the ceiling, never above it
+      sinceGrow: 0,     // frames since the last growth, for the calm rule
       lastL: new Float32Array(1024),
       lastR: new Float32Array(1024),
       fade: 0,
@@ -356,9 +368,14 @@
         if (pcm.frames < pcm.target >> 1) {
           pcm.target = Math.min(pcm.ceil, pcm.target + 480);
           pcm.sinceShrink = 0;
+          pcm.sinceGrow = 0;
         } else {
           pcm.sinceShrink += n;
-          if (pcm.sinceShrink >= 14400 && pcm.frames > pcm.target + 2400) {
+          pcm.sinceGrow += n;
+          // shrink only on a line that has been calm for 5 s after the last
+          // growth, and only when 100 ms are spare. a line that grows every
+          // second never shrinks, which is the point.
+          if (pcm.sinceShrink >= 14400 && pcm.sinceGrow >= 240000 && pcm.frames > pcm.target + 4800) {
             pcm.target = Math.max(pcm.floor, pcm.target - 240);
             pcm.sinceShrink = 0;
           }
@@ -366,11 +383,15 @@
         return;
       }
 
-      // starved: keep the clock going with the last block, faded out
+      // starved: keep the clock going with the last block, faded out. the
+      // target goes up at once, so the next hole of the same size is covered.
       if (!pcm.starved) {
         pcm.starved = true;
         pcm.fade = n;
         if (playing) pcm.stutters++;
+        pcm.target = Math.min(pcm.ceil, pcm.target + 2400);
+        pcm.sinceGrow = 0;
+        pcm.sinceShrink = 0;
       }
       for (var j = 0; j < n; j++) {
         var g = pcm.fade > 0 ? pcm.fade / n : 0;
@@ -563,15 +584,39 @@
 
   // ---- latency and stutters -----------------------------------------------
 
+  // what the browser adds after the queue: its own base latency plus the time
+  // the device takes. on a phone that is the part the page cannot remove.
+  function deviceDelay() {
+    if (!ac) return 0;
+    var base = (ac.baseLatency || 0) + (ac.outputLatency || 0);
+    return base * 1000;
+  }
+
   function outputDelay() {
-    if (!ac || typeof ac.getOutputTimestamp !== 'function') return 0;
+    var dev = deviceDelay();
+    if (!ac || typeof ac.getOutputTimestamp !== 'function') return dev;
     var ts = ac.getOutputTimestamp();
-    if (!ts || !ts.contextTime || !ts.performanceTime) return 0;
-    return Math.max(0, (ac.currentTime - ts.contextTime) * 1000);
+    if (!ts || !ts.contextTime || !ts.performanceTime) return dev;
+    var now = Math.max(0, (ac.currentTime - ts.contextTime) * 1000);
+    return Math.max(now, dev);
+  }
+
+  // half of one plain http round trip: the wire, as the page sees it. read
+  // every 5 s in the display timer, never in the audio clock.
+  var wireMs = null;
+  var lastWireAt = 0;
+  function pingWire(now) {
+    if (now - lastWireAt < 5000) return;
+    lastWireAt = now;
+    var t0 = performance.now();
+    fetch('/api/info', { cache: 'no-store' }).then(function () {
+      wireMs = (performance.now() - t0) / 2;
+    }).catch(function () {});
   }
 
   function tick() {
     var now = performance.now();
+    pingWire(now);
     if (dc && dc.readyState === 'open' && now - lastPingAt > 500) {
       lastPingAt = now;
       pings++;
@@ -602,6 +647,7 @@
 
     if (path === 'lossless') {
       var queued = pcm ? Math.round((pcm.frames / 48000) * 1000) : 0;
+      // the queued audio is the wire already: no second wire term here
       draw(rtt, queued ? Math.round(out + queued) : null);
       drawStutter();
       drawMeter();
@@ -631,8 +677,8 @@
   }
 
   function draw(rtt, audio) {
-    last = { audio: audio, rtt: rtt };
-    var text = 'latency: ' + (audio == null ? '—' : audio) + ' ms audio · ' + (rtt == null ? '—' : rtt) + ' ms rtt';
+    last = { audio: audio, rtt: rtt, wire: wireMs, device: deviceDelay() };
+    var text = 'latency: ' + (audio == null ? '—' : audio) + ' ms total · ' + (rtt == null ? '—' : rtt) + ' ms rtt';
     if (text === shown) return;
     shown = text;
     latEl.hidden = false;
@@ -699,9 +745,10 @@
       sr += r2 * r2;
     }
 
-    // peaks fall back about 1 db per 85 ms block, so the number can be read
-    meterData.peakL = pl > meterData.peakL ? pl : meterData.peakL * 0.9;
-    meterData.peakR = pr > meterData.peakR ? pr : meterData.peakR * 0.9;
+    // peaks hold until the display reads them (every 700 ms): the line then
+    // shows the peak of the last 0.7 s, not a decayed guess
+    if (pl > meterData.peakL) meterData.peakL = pl;
+    if (pr > meterData.peakR) meterData.peakR = pr;
     meterData.peakLdb = meterData.peakL > 0 ? 20 * Math.log10(meterData.peakL) : -Infinity;
     meterData.peakRdb = meterData.peakR > 0 ? 20 * Math.log10(meterData.peakR) : -Infinity;
 
@@ -740,6 +787,9 @@
     var lu = shortTermLufs();
     meterData.lufs = lu;
     var text = 'peak ' + db(meterData.peakLdb) + ' / ' + db(meterData.peakRdb) + ' db · short-term ' + db(lu) + ' lufs';
+    // the next window starts here: the number stays a true peak, not a fall
+    meterData.peakL = 0;
+    meterData.peakR = 0;
     if (text === shownMeter) return;
     shownMeter = text;
     peaksEl.hidden = false;
@@ -988,6 +1038,8 @@
         queuedFrames: pcm.frames,
         queuedMs: Math.round((pcm.frames / 48000) * 1000),
         targetMs: Math.round((pcm.target / 48000) * 1000),
+        floorMs: Math.round((pcm.floor / 48000) * 1000),
+        ceilMs: Math.round((pcm.ceil / 48000) * 1000),
         stutters: pcm.stutters,
         overruns: pcm.overruns,
         bytes: pcm.bytes,
@@ -996,6 +1048,15 @@
         lastError: pcm.lastError
       } : null,
       lat: last,
+      delay: {
+        queuedMs: pcm ? Math.round((pcm.frames / 48000) * 1000) : null,
+        bufferMs: pcm ? Math.round((pcm.target / 48000) * 1000) : null,
+        deviceMs: Math.round(deviceDelay() * 10) / 10,
+        baseMs: ac ? Math.round((ac.baseLatency || 0) * 1000) : null,
+        outputMs: ac ? Math.round((ac.outputLatency || 0) * 1000) : null,
+        wireMs: wireMs == null ? null : Math.round(wireMs * 10) / 10,
+        totalMs: last.audio
+      },
       reconnecting: reconnecting,
       reconnects: reconnects,
       session: session,
