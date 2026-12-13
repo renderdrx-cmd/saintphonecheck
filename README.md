@@ -5,7 +5,7 @@ on the same network. the phone opens a page over the local network, taps once
 (only if the browser asks), and hears the mix. no app, no account, nothing
 leaves the lan.
 
-version 0.5.0.
+version 0.5.1.
 
 ## what it does
 
@@ -20,6 +20,18 @@ version 0.5.0.
   `tools/phone/index.html`.
 - only your LAN, no account, nothing leaves your network. the page says so, and
   the plug-in makes no request to anything outside your network.
+
+## what 0.5.1 fixes
+
+- **the rtt on the lossless path.** the latency line ended with `— ms rtt` on
+  the default pcm path, because the round trip came only from the opus data
+  channel. the page now times one small request to the plug-in's own server,
+  one every 5 s, in the display timer and never in the audio callback. the
+  line is the same as before: `latency: 132 ms total · 3 ms rtt`. before the
+  first answer it shows only the total, with no placeholder, and the number
+  comes back by itself after a reconnect.
+- nothing else moved: same buffer, same floor, same meter, same mono button,
+  same reconnect, same page.
 
 ## what 0.5.0 adds
 

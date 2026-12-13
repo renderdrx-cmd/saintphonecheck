@@ -54,8 +54,44 @@ report, the numbers, the pictures and the feature runs are here.
 | `features/hard-44100.json` | the same at a 44.1 khz host rate |
 | `features/hard-96000.json` | the same at a 96 khz host rate |
 | `features/reconnect.json` | the stream cut at 7 s, then nothing but the page itself |
+| `features/rtt-48000.json` | 0.5.1: two phones, 120 ms block, the rtt in the line |
+| `features/rtt-44100.json` | the same at a 44.1 khz host rate |
+| `features/rtt-96000.json` | the same at a 96 khz host rate |
+| `features/rtt-reconnect.json` | 0.5.1: the stream cut at 7 s, the rtt after it came back |
 | `features/meter.json` | the meter against a -20 dbfs sine in one channel |
 | `features/meter-stereo.json` | the meter against the same sine in both channels |
+
+## 0.5.1: the rtt on the lossless path
+
+the latency line used to end with `— ms rtt` on the default pcm path: the round
+trip came only from the opus data channel, and the pcm page never opens one. the
+page now times one small `GET /api/info` request to the plug-in's own server,
+one every 5 s, in the display timer. the whole round trip is the number in the
+line; half of it is the wire in the table below. the audio callback is not
+touched, and no dash is drawn any more: before the first answer the line shows
+only the total.
+
+two phones, 120 ms block on the main thread every second, the page the plug-in
+ships:
+
+| host rate | phone | gaps | buffer settled | queued | total | rtt | line |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 48 khz | 0 | 0 | 60 ms | 90 ms | 136 ms | 21 ms | `latency: 136 ms total · 21 ms rtt` |
+| 48 khz | 1 | 0 | 60 ms | 71 ms | 131 ms | 5 ms | `latency: 131 ms total · 5 ms rtt` |
+| 44.1 khz | 0 | 0 | 400 ms | 47 ms | 81 ms | 8 ms | `latency: 81 ms total · 8 ms rtt` |
+| 44.1 khz | 1 | 0 | 400 ms | 50 ms | 79 ms | 20 ms | `latency: 79 ms total · 20 ms rtt` |
+| 96 khz | 0 | 0 | 60 ms | 101 ms | 142 ms | 9 ms | `latency: 142 ms total · 9 ms rtt` |
+| 96 khz | 1 | 0 | 60 ms | 107 ms | 157 ms | 16 ms | `latency: 157 ms total · 16 ms rtt` |
+
+with the stream cut at 7 s the page came back by itself (`reconnects 1`) and the
+line was `latency: 95 ms total · 19 ms rtt`: the rtt is there again. the one gap
+in that run is the cut itself.
+
+on this machine a 44.1 khz host lets the target climb to its 400 ms ceiling while
+the queue stays short (22–56 ms) and no block is dropped; the reported total
+stays 60–98 ms. that predates this fix: the 0.5.0 page, run through the same
+harness on the same vm, did the same (400/400 ms, 0 gaps) and still showed the
+dash. the 48 and 96 khz runs settle at the 60 ms floor.
 
 ## 0.5.0: the delay, and the floor under it
 

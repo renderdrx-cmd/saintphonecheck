@@ -1,0 +1,50 @@
+{
+  "listeners": 1,
+  "phonesReported": 1,
+  "path": "lossless",
+  "seconds": 24.39,
+  "stallMs": 0,
+  "floorAsked": null,
+  "monoAt": 0,
+  "offlineAt": 7,
+  "offlineFor": 4,
+  "phones": [
+    {
+      "index": 0,
+      "state": "playing",
+      "states": [
+        "playing",
+        "cut:reconnecting",
+        "cut:playing",
+        "back:playing"
+      ],
+      "mono": false,
+      "reconnecting": false,
+      "reconnects": 1,
+      "help": false,
+      "gaps": 1,
+      "stutters": 1,
+      "overruns": 0,
+      "bufferMs": 400,
+      "floorMs": 60,
+      "delay": {
+        "queuedMs": 44,
+        "bufferMs": 400,
+        "deviceMs": 42,
+        "baseMs": 10,
+        "outputMs": 32,
+        "wireMs": 9.7,
+        "rttMs": 19.4,
+        "totalMs": 95
+      },
+      "bufferSettled": 400,
+      "meter": {
+        "peakLdb": -4.3,
+        "peakRdb": -4.57,
+        "lufs": -8.19
+      },
+      "meterSamples": 15,
+      "text": "latency: 95 ms total · 19 ms rtt"
+    }
+  ]
+}

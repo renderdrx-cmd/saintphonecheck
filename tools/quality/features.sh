@@ -59,7 +59,8 @@ for p in d['phones']:
     d = p.get('delay') or {}
     print(f"    floor {p.get('floorMs')} ms  queued {d.get('queuedMs')} ms  buffer {d.get('bufferMs')} ms"
           f"  device {d.get('deviceMs')} ms (base {d.get('baseMs')}, out {d.get('outputMs')})"
-          f"  wire {d.get('wireMs')} ms  total {d.get('totalMs')} ms")
+          f"  wire {d.get('wireMs')} ms  rtt {d.get('rttMs')} ms  total {d.get('totalMs')} ms")
+    print(f"    line: {p.get('text')}")
     print(f"    meter peak {p['meter']['peakLdb']} / {p['meter']['peakRdb']} db  short-term {p['meter']['lufs']} lufs  ({p['meterSamples']} samples)")
     print(f"    states seen: {', '.join(p['states'])}")
 PY

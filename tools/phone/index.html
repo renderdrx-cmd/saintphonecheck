@@ -130,7 +130,7 @@
   <p id="main">waiting for sound</p>
   <div id="level"><i id="fill"></i></div>
   <button id="tap" type="button" hidden>tap to start</button>
-  <p id="latency" hidden>latency: —</p>
+  <p id="latency" hidden></p>
   <p id="stutter" hidden>stutter: 0</p>
   <p id="peaks" hidden>—</p>
   <p id="path" hidden>—</p>
@@ -601,17 +601,26 @@
     return Math.max(now, dev);
   }
 
-  // half of one plain http round trip: the wire, as the page sees it. read
-  // every 5 s in the display timer, never in the audio clock.
-  var wireMs = null;
+  // one small plain http request to the plug-in's own server: the whole round
+  // trip is the rtt the page shows, half of it is the wire. read every 5 s in
+  // the display timer, never in the audio clock. it runs on both paths, so the
+  // pcm page has an rtt without a data channel, and the opus page has one
+  // before its first data channel answer.
+  var wireMs = null;    // one way, half of the round trip
+  var linkMs = null;    // the whole round trip, shown as rtt
   var lastWireAt = 0;
   function pingWire(now) {
     if (now - lastWireAt < 5000) return;
     lastWireAt = now;
     var t0 = performance.now();
     fetch('/api/info', { cache: 'no-store' }).then(function () {
-      wireMs = (performance.now() - t0) / 2;
-    }).catch(function () {});
+      var ms = performance.now() - t0;
+      linkMs = ms;
+      wireMs = ms / 2;
+    }).catch(function () {
+      // no answer: keep the last number and ask again in about 2 s
+      lastWireAt = now - 3000;
+    });
   }
 
   function tick() {
@@ -632,7 +641,11 @@
       blocked = false;
       render();
     }
-    var rtt = rtts.length ? Math.round(Math.min.apply(null, rtts)) : null;
+    // the data channel gives the opus rtt; the plain http request gives it on
+    // the pcm path, where there is no data channel at all
+    var rtt = rtts.length
+      ? Math.round(Math.min.apply(null, rtts))
+      : (linkMs == null ? null : Math.round(linkMs));
     var out = outputDelay();
     var jb = 0;
     var dec = 0;
@@ -678,11 +691,16 @@
 
   function draw(rtt, audio) {
     last = { audio: audio, rtt: rtt, wire: wireMs, device: deviceDelay() };
-    var text = 'latency: ' + (audio == null ? '—' : audio) + ' ms total · ' + (rtt == null ? '—' : rtt) + ' ms rtt';
+    // only what is known, and no placeholder: the rtt fills in on its own in
+    // the first second, and again right after a reconnect
+    var parts = [];
+    if (audio != null) parts.push(audio + ' ms total');
+    if (rtt != null) parts.push(rtt + ' ms rtt');
+    var text = parts.length ? 'latency: ' + parts.join(' · ') : '';
     if (text === shown) return;
     shown = text;
-    latEl.hidden = false;
-    latEl.textContent = text;
+    latEl.hidden = !text;
+    if (text) latEl.textContent = text;
   }
 
   // one small line, so a dropout at the other end of the room has a number
@@ -1055,6 +1073,7 @@
         baseMs: ac ? Math.round((ac.baseLatency || 0) * 1000) : null,
         outputMs: ac ? Math.round((ac.outputLatency || 0) * 1000) : null,
         wireMs: wireMs == null ? null : Math.round(wireMs * 10) / 10,
+        rttMs: linkMs == null ? null : Math.round(linkMs * 10) / 10,
         totalMs: last.audio
       },
       reconnecting: reconnecting,
