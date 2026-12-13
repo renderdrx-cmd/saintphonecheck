@@ -179,7 +179,10 @@ fn handle(mut stream: TcpStream, tx: UnboundedSender<Signal>, shared: Arc<Shared
                     "phone": address,
                     "peer": true,
                     "path": if lossless { "lossless" } else { "opus" },
-                    "listeners": shared.pcm_clients.lock().unwrap().len()
+                    "listeners": shared.pcm_clients.lock().unwrap().len(),
+                    // frames of the 48 khz stream captured so far: the page
+                    // measures the real delay with it
+                    "pos": shared.pcm_pos.load(Ordering::Relaxed),
                 }),
             );
         }
