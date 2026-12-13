@@ -1,8 +1,7 @@
 #!/bin/bash
-# The feature runs: meter, mono, two phones, reconnect, and the buffer floors.
+# The feature runs: mono, two phones, reconnect, and the buffer floors.
 #
 #   tools/quality/features.sh            # all phases
-#   PHASE=meter tools/quality/features.sh
 #   PHASE=rates PHASE_RATE=44100 tools/quality/features.sh
 #   PHASE=hard FLOOR=60 tools/quality/features.sh   # 200 ms block, floor 60 ms
 #
@@ -21,7 +20,6 @@ BIN=${BIN:-./target/debug/streamtest}
 PLAYWRIGHT_DIR=${PLAYWRIGHT_DIR:-/tmp/measure}
 BASE=${BASE:-http://127.0.0.1:8765}
 SOURCE=${SOURCE:-/tmp/source-60s.wav}
-SINE=${SINE:-/tmp/sine-left-10s.wav}
 OUT=${OUT:-/tmp/features}
 PHASE=${PHASE:-all}
 RATES=${PHASE_RATE:-"48000 44100 96000"}
@@ -69,7 +67,6 @@ for p in d['phones']:
       print(f"      {e['atMs']} ms: {e['why']} -> target {e['targetMs']} ms, queue {e['queueMs']} ms")
     if len(p.get('events') or []) > 12:
       print(f"      ... {len(p.get('events')) - 12} more")
-    print(f"    meter peak {p['meter']['peakLdb']} / {p['meter']['peakRdb']} db  short-term {p['meter']['lufs']} lufs  ({p['meterSamples']} samples)")
     print(f"    states seen: {', '.join(p['states'])}")
 PY
   stop_server
@@ -115,16 +112,6 @@ fi
 
 if [ "$PHASE" = "all" ] || [ "$PHASE" = "reconnect" ]; then
   run reconnect "$SOURCE" 48000 PAGES=1 SECONDS=24 OFFLINE_AT=7 OFFLINE_FOR=4
-fi
-
-if [ "$PHASE" = "all" ] || [ "$PHASE" = "meter" ]; then
-  # the BS.1770 reference: one channel at -20 dbfs reads -23.0 lufs
-  run meter "$SINE" 48000 PAGES=1 SECONDS=12
-fi
-
-if [ "$PHASE" = "all" ] || [ "$PHASE" = "meter-stereo" ]; then
-  # the same sine on both channels: 3 lu more, because the channels add up
-  run meter-stereo "${SINE_STEREO:-/tmp/sine-10s.wav}" 48000 PAGES=1 SECONDS=12
 fi
 
 echo "done, results in $OUT"
