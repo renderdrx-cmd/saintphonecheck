@@ -322,7 +322,7 @@ path does not use this buffer at all.
 
 ## install on windows
 
-1. copy `saintphonecheck.vst3` into `C:\\Program Files\\Common Files\\VST3\\`.
+1. copy `saintphonecheck.vst3` into `C:\Program Files\Common Files\VST3\`.
 2. open it in the daw as an insert on the master or on any stereo track.
 3. the first start asks for a firewall rule: **allow it for private networks**.
    without that rule the phone cannot reach the plug-in. the plug-in never
