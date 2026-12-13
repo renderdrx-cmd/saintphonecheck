@@ -180,6 +180,9 @@ async fn pump(shared: Arc<Shared>, mut rx: UnboundedReceiver<Signal>, consumer: 
     let mut pcm = Vec::<f32>::new();
     let mut frame = vec![0f32; frame_size * 2];
     let mut packet = vec![0u8; MAX_PACKET_BYTES];
+    // frames of the 48 khz stream made so far: the clock the phone compares
+    // its own play position with
+    let mut pcm_pos: u64 = 0;
 
     let mut ticker = tokio::time::interval(Duration::from_millis(2));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -245,14 +248,28 @@ async fn pump(shared: Arc<Shared>, mut rx: UnboundedReceiver<Signal>, consumer: 
         }
 
         // lossless listeners get the same 48 khz stereo samples as raw f32,
-        // bit for bit, before any codec touches them
-        if !pcm.is_empty() && !shared.pcm_clients.lock().unwrap().is_empty() {
-            let mut bytes = Vec::with_capacity(pcm.len() * 4);
+        // bit for bit, before any codec touches them. every chunk starts with
+        // a 16 byte head: a magic, its frame count and where it sits on the
+        // capture clock. the page needs the position to say how old the audio
+        // it plays is; its own queue cannot tell it that.
+        let frames_out = (pcm.len() / 2) as u64;
+        if frames_out > 0 {
+            shared
+                .pcm_pos
+                .store(pcm_pos + frames_out, Ordering::Relaxed);
+        }
+        if frames_out > 0 && !shared.pcm_clients.lock().unwrap().is_empty() {
+            let mut bytes = Vec::with_capacity(16 + pcm.len() * 4);
+            bytes.extend_from_slice(b"SPC2");
+            bytes.extend_from_slice(&(frames_out as u32).to_le_bytes());
+            bytes.extend_from_slice(&pcm_pos.to_le_bytes());
             for sample in &pcm {
                 bytes.extend_from_slice(&sample.to_le_bytes());
             }
             let chunk = Bytes::from(bytes);
-            shared.pcm_sent.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            shared
+                .pcm_sent
+                .fetch_add(frames_out * 8, Ordering::Relaxed);
             let mut clients = shared.pcm_clients.lock().unwrap();
             clients.retain(|(_, sender)| match sender.try_send(chunk.clone()) {
                 Ok(()) => true,
@@ -263,6 +280,7 @@ async fn pump(shared: Arc<Shared>, mut rx: UnboundedReceiver<Signal>, consumer: 
                 Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
             });
         }
+        pcm_pos += frames_out;
 
         let Some(current) = peer.as_ref() else {
             pcm.clear();
