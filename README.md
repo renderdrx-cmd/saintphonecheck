@@ -5,7 +5,7 @@ the stereo mix of the daw to a phone on the same network. the phone opens a page
 over the local network, taps once (only if the browser asks), and hears the mix.
 no app, no account, nothing leaves the lan.
 
-version 0.6.1.
+version 0.6.2.
 
 ## what it does
 
@@ -20,6 +20,62 @@ version 0.6.1.
   `tools/phone/index.html`.
 - only your LAN, no account, nothing leaves your network. the page says so, and
   the plug-in makes no request to anything outside your network.
+
+## what 0.6.2 fixes
+
+- **the delay no longer grows.** saint measured about **15 s** after a while on
+a real phone, while the page showed the small number it computed at start. two
+things were wrong. the player took one frame out of the queue for every frame
+the phone played, so a phone clock that runs a hair fast or slow (or a safari
+context that is 44.1 khz while the stream is 48) filled the queue a little more
+every second, and the page only ever showed its own queue, never the delay the
+listener hears. now the page reads from the queue at the speed the queue needs:
+1 ms of dead band around the target, then a correction in proportion to the
+error, up to **2 %** (a phone is never off by more than a few thousandths of a
+percent, so on a real phone the bend is not audible). the queue has a hard cap
+of **500 ms**; if it ever gets past it, the page drops the stale audio back to
+the target and fades the cut in over 3 ms, so there is no click. this holds the
+buffer at its depth for the whole session.
+- **the page shows the real end-to-end delay.** every `/pcm` chunk now starts
+with a 16 byte head: a magic, the frame count and the frame position on the
+plug-in's own capture clock. the page compares the position of the frame it is
+playing with the position the plug-in has captured (read from `/api/info`,
+refreshed about once a second) and shows that, plus the wire and what the
+browser adds. the line reads `latency: 96 ms · max 116 ms · 4 ms rtt`: live,
+with the worst of the session next to it. it cannot show 60 ms while the truth
+is seconds, because the two numbers it needs are positions, not clocks. if the
+cap fires, the small line under it says so: `dropped 4.9 s`.
+- **a stream that stalled upstream is restarted.** if the delay stays above
+900 ms for about 2 s, the backlog is sitting in a socket the page cannot reach,
+so the page drops what it has and asks again. the new stream starts at the live
+edge, and the line says `restarted 1`.
+- **`keep screen on` really keeps the screen on.** the wake lock is asked for
+again every time the system releases it (the `release` event fires when the
+phone turns it off) and every time the page comes back to the front; a request
+that is refused falls back to the video instead of giving up. the fallback is a
+real 16x16 element inside the card, nearly transparent, muted, looping and
+`playsinline`, and it is started again if it pauses. the button shows the true
+state, and if neither path works the page says `this browser will not keep the
+screen on` in one short line instead of pretending.
+- **the two buttons show their state with light, not words.** `mono` and
+`keep screen on` ended with `mono on` and `keep screen on: on` in 0.6.1. now the
+label and the outline get brighter while the control is on, the same shape as
+the rest of the page, and nothing else moved: same place, same size, no check
+mark, no `on` or `off` text.
+
+what a long run measured here (chromium headless, phone page against the real
+engine, one page):
+
+| run | seconds | buffer | delay the page showed | gaps |
+| --- | --- | --- | --- | --- |
+| source at the wall clock | 200 | 28-176 ms, middle 52 | 98 ms middle, 222 ms worst | 0 |
+| source 2 % fast (a phone clock 2 % off) | 200 | 31-61 ms, middle 46 | 101 ms middle, 127 ms worst | 0 |
+| page at 44.1 khz, stream at 48 | 130 | 36-113 ms, middle 51 | 96 ms middle, 156 ms worst | 0 blocks dropped |
+| page's main thread frozen 5 s once | 75 | back to the target | 285 ms worst, never seconds | 4.9 s dropped |
+
+no run grew: the first and the last number are the same size. the 44.1 khz run
+is the one that mattered: before this fix it filled the queue by 8 % of a second
+every second, which is 15 s in three minutes.
 
 ## what 0.6.1 fixes
 
@@ -173,7 +229,9 @@ two paths, same port, same page.
   `lossless pcm` parameter. the page reads it from `/pcm` as one plain http body
   and plays it through web audio behind a jitter buffer. nothing is compressed
   and nothing is processed: the samples the page receives are the samples the
-  ring held. on a lan this is 3 mbit/s, which is free.
+  ring held. on a lan this is 3 mbit/s, which is free. every chunk carries a
+  16 byte head, `SPC2` then the frame count and the frame position on the
+  capture clock, which is what the page measures the delay with.
 - **the jitter buffer** is the part that makes it playable on wifi. it starts at
   the floor (60 ms), has that same floor under it, grows by 10 ms whenever the
   queue gets thin, 50 ms more when it ever has to repeat a block, and shrinks by
@@ -182,7 +240,11 @@ two paths, same port, same page.
   clock. if the queue does empty, it repeats the last block with a 21 ms fade
   and keeps the graph running, and adds one to the stutter counter. it never
   stops, so a short stall of the network or of the page is a fade and not a
-  silence.
+  silence. the player takes frames out at the speed the queue needs (up to 2 %
+  faster or slower than one for one), so a clock that differs from the stream
+  does not move the delay, and a queue past the 500 ms hard cap is dropped back
+  to the target with a 3 ms fade in. the phase from the header lets the page
+  restart the stream at the live edge when a socket upstream of it stalled.
 - **opus** (fallback for weak wifi, or `lossless pcm` off): 48 khz stereo, 20 ms
   frames, complexity 10, 320 kbps (`maxaveragebitrate=320000`, `stereo=1`,
   `sprop-stereo=1`, `useinbandfec=0`, `usedtx=0`), webrtc with local candidates
@@ -260,7 +322,7 @@ path does not use this buffer at all.
 
 ## install on windows
 
-1. copy `saintphonecheck.vst3` into `C:\Program Files\Common Files\VST3\`.
+1. copy `saintphonecheck.vst3` into `C:\\Program Files\\Common Files\\VST3\\`.
 2. open it in the daw as an insert on the master or on any stereo track.
 3. the first start asks for a firewall rule: **allow it for private networks**.
    without that rule the phone cannot reach the plug-in. the plug-in never
@@ -274,7 +336,7 @@ path does not use this buffer at all.
 
 ## install on macos
 
-1. unzip `saintphonecheck-0.6.1-macos.zip`.
+1. unzip `saintphonecheck-0.6.2-macos.zip`.
 2. copy `saintphonecheck.vst3` into `~/Library/Audio/Plug-Ins/VST3/` for your own
    user, or into `/Library/Audio/Plug-Ins/VST3/` to install it for every user on
    the mac (that one asks for an admin password). in the finder, `go` → `go to
@@ -297,7 +359,10 @@ the quarantine flag comes from the downloaded zip, so the `xattr` line has to
 point at `saintphonecheck.vst3` where it sits after you copy it.
 
 if the sound drops out, look at the small line under the latency: it reads
-`stutter: n` and `buffer: n ms`. send that number with the report.
+`stutter: n`, `buffer: n/n ms` (queued over target) and, when it happened,
+`dropped 4.9 s` or `restarted 1`. send that line with the report. the latency
+line above it is the delay a listener hears, with the worst of the session next
+to it.
 
 the phone and the computer must be on the same network, and the network must
 allow the two devices to talk to each other (guest wifi often does not).
@@ -316,8 +381,15 @@ wifi. these are the parts that need his machines and his ears:
   the host must stay open, also when a phone is playing at that moment.
 - the first load on a real iphone and android: does the page start without a
   tap, and does it show `tap to start` when the browser blocks the sound.
-- `keep screen on` on a real phone: does the screen stay awake for a long
-  session, and does it come back after the page was hidden and shown again.
+- `keep screen on` on a real iphone and android: does the screen stay awake for
+  a long session (the page held a 16x16 muted video for 200 s here, but no real
+  phone can be asked), does it come back after the page was hidden and shown
+  again, and does the little line stay empty.
+- the delay after ten minutes on a real phone: the page here held the buffer for
+  200 s against a source running 2 % fast and at a 44.1 khz page rate, and the
+  number it showed was the same at the end as at the start. a real phone and a
+  real daw have their own clocks, so the numbers to compare are the ones the
+  page shows.
 - the real firewall prompt on the first start, and whether the phone reaches the
   plug-in on his network.
 - a real iphone or android: the silent switch, one tap on ios, the mono button
@@ -353,14 +425,25 @@ the release assets are `saintphonecheck-<version>-windows-x64.zip` and
   the measured audio delay and round trip.
 - `tools/quality.mjs` — records what the phone page receives, as a wav.
 - `tools/quality/features.mjs` — the feature runs: mono, two pages, a cut
-  stream and a reconnect, all against the real engine, plus the delay parts.
+  stream and a reconnect, all against the real engine, plus the delay parts and
+  `FREEZE_AT` / `FREEZE_FOR` for one long block of the page's main thread.
+- `tools/quality/soak.mjs` — one page for minutes, printing the buffer and the
+  delay once a second, so growth shows up. `RATE=44100` asks the page for a
+  44.1 khz context, `SPC_TEMPO=0.98` on `streamtest` makes the source 2 % slow.
+- `tools/quality/ui.mjs` — the two buttons and both keep-screen-on paths, with a
+  fake wake lock that answers and one that refuses.
+- `tools/quality/ratetest.mjs` — how fast this machine's audio clock really runs,
+  and `tools/quality/rates.mjs` — frames in and frames out per second, which is
+  where a growing queue comes from.
 - `tools/quality/make_source.py`, `tools/quality/analyze.py` — make the test
   signal, then compare the recording with it (null test, snr, gaps, spectrogram).
+  `make_source_plain.py` makes the same signal without numpy.
 - `tools/quality/gaprun.sh`, `tools/quality/features.sh` — the long runs at each
   host rate, and the feature and floor runs (`PHASE=hard FLOOR=50`).
 - `cargo run --bin streamtest` — headless run of the same engine the plug-in
   uses, with a 440 hz test tone instead of the daw. set `SPC_WAV=` to feed it a
-  wav file instead, and `SPC_RATE=` for a host rate other than 48 khz.
+  wav file instead, `SPC_RATE=` for a host rate other than 48 khz, and
+  `SPC_TEMPO=` to run the source slower or faster than the wall clock.
 
 ## known limits
 
@@ -371,6 +454,12 @@ measured here: chromium headless with an iphone user agent, phone page against
 - lossless path, page against `streamtest`: 3 072 kbps on the wire, 0 gaps in
   62 s at 48 khz, 44.1 khz and 96 khz, 0 gaps with the page blocked 120 ms every
   second, 0 gaps with two phones and mono on, jitter buffer settled at 60 ms.
+- the delay on the phone page is now measured, not inferred: the page compares
+  the capture position in the stream with the position it is playing, so the wire,
+  the socket, the queue and the browser are all in the number. 200 s of playback
+  showed 98 ms in the middle and 222 ms at worst, and a phone clock 2 % off the
+  stream showed 101 ms, steady. before 0.6.2 the page showed only its own queue
+  and a slow phone clock filled it without limit.
 - audio delay on the phone page, 0.5.0: 60 ms of buffer at rest, plus about
   42 ms of browser output in this vm, plus the wire. 91–153 ms total measured,
   where 0.4.0 measured 161–232 ms of queue. the floor was found by measurement,
