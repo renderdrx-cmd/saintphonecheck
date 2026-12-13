@@ -113,7 +113,7 @@ fn handle(mut stream: TcpStream, tx: UnboundedSender<Signal>, shared: Arc<Shared
             reply(&mut stream, 200, "text/html; charset=utf-8", PAGE)
         }
         ("GET", "/api/poll") => poll(&mut stream, &shared, &query),
-        ("POST", "/api/join") => join(&mut stream, &tx, &shared),
+        ("POST", "/api/join") => join(&mut stream, &tx, &shared, &body),
         ("POST", "/api/send") => forward(&mut stream, &tx, &body),
         ("POST", "/api/leave") => leave(&mut stream, &shared),
         ("GET", "/pcm") => pcm(stream, &shared),
@@ -138,7 +138,8 @@ fn handle(mut stream: TcpStream, tx: UnboundedSender<Signal>, shared: Arc<Shared
 
 /// Raw pcm: 48 khz stereo f32, little endian, no header, until the client
 /// leaves. A plain http body, so the page reads it with fetch().body like any
-/// other stream. Nothing is compressed or processed on the way.
+/// other stream. Nothing is compressed or processed on the way. Several phones
+/// can read it at the same time; each gets its own queue.
 fn pcm(mut stream: TcpStream, shared: &Arc<Shared>) {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     // one second of slack: a phone that pauses for a moment must not lose a
@@ -183,15 +184,24 @@ fn query_value(query: &str, key: &str) -> Option<String> {
     })
 }
 
-fn join(stream: &mut TcpStream, tx: &UnboundedSender<Signal>, shared: &Arc<Shared>) {
-    let id = format!(
-        "{}-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0),
-        NEXT_ID.fetch_add(1, Ordering::Relaxed)
-    );
+fn join(stream: &mut TcpStream, tx: &UnboundedSender<Signal>, shared: &Arc<Shared>, body: &[u8]) {
+    // a page that comes back keeps its token, so the address in its url and in
+    // localStorage still names the same session
+    let given = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("sid").and_then(|s| s.as_str()).map(str::to_string))
+        .filter(|s| !s.is_empty() && s.len() <= 64);
+    let id = match given {
+        Some(sid) => sid,
+        None => format!(
+            "{}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ),
+    };
     let link = PhoneLink::new(id.clone());
     *shared.connected.lock().unwrap() = Some(link.clone());
     let _ = tx.send(Signal::Joined(link));

@@ -1,5 +1,6 @@
-//! The editor: a big qr code, the address to type, and one status line.
-//! Dark on light, inverted in dark mode. No colours, no gradients.
+//! The editor: a big qr code, the address to type, how many phones are playing
+//! and one line about the network. Dark on light, inverted in dark mode. No
+//! colours, no gradients.
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -124,14 +125,17 @@ pub fn create(shared: Arc<Shared>) -> Option<Box<dyn Editor>> {
             ctx.set_visuals(visuals);
 
             let busy = state.shared.port_busy.load(Ordering::SeqCst);
-            let listening = state.shared.listening.load(Ordering::SeqCst);
+            let phones = state.shared.phones();
             let url = state.shared.address.lock().unwrap().clone();
+
+            // the phone count changes without a click, so repaint twice a second
+            ctx.request_repaint_after(Duration::from_millis(500));
 
             egui::CentralPanel::default().show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(18.0);
 
-                    let height_left = (ui.available_height() - 92.0).max(140.0);
+                    let height_left = (ui.available_height() - 126.0).max(140.0);
                     let side = ui.available_width().min(height_left).max(140.0);
 
                     if busy || url.is_empty() {
@@ -171,19 +175,29 @@ pub fn create(shared: Arc<Shared>) -> Option<Box<dyn Editor>> {
                         );
                         ui.add_space(8.0);
                         ui.label(
-                            RichText::new(if listening {
-                                "listening"
-                            } else {
-                                "not connected"
-                            })
-                            .size(11.0)
-                            .color(p.mid),
+                            RichText::new(phones_text(phones))
+                                .size(11.0)
+                                .color(p.mid),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("only your LAN, no account, nothing leaves your network")
+                                .size(9.0)
+                                .color(p.dim),
                         );
                     }
                 });
             });
         },
     )
+}
+
+fn phones_text(phones: usize) -> String {
+    match phones {
+        0 => "no phone connected".to_string(),
+        1 => "1 phone connected".to_string(),
+        n => format!("{n} phones connected"),
+    }
 }
 
 fn draw_qr(ui: &mut egui::Ui, qr: &Qr, side: f32, p: &Palette) {
