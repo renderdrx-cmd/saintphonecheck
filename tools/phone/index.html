@@ -82,7 +82,24 @@
     border-color:var(--mid);
     outline:none;
   }
-  #latency,#stutter,#path{
+  #mono{
+    -webkit-appearance:none;
+    appearance:none;
+    display:block;
+    margin:12px auto 0;
+    padding:4px 10px;
+    background:transparent;
+    color:var(--dim);
+    border:1px solid var(--line);
+    border-radius:2px;
+    font:inherit;
+    font-size:10px;
+    letter-spacing:.06em;
+    cursor:pointer;
+  }
+  #mono.on{color:var(--fg);border-color:var(--mid)}
+  #mono:hover,#mono:focus-visible{color:var(--mid);border-color:var(--mid);outline:none}
+  #latency,#stutter,#path,#peaks,#help{
     margin:6px 0 0;
     color:var(--dim);
     font-size:10px;
@@ -115,10 +132,14 @@
   <button id="tap" type="button" hidden>tap to start</button>
   <p id="latency" hidden>latency: —</p>
   <p id="stutter" hidden>stutter: 0</p>
+  <p id="peaks" hidden>—</p>
   <p id="path" hidden>—</p>
+  <p id="help" hidden>scan the code again to connect</p>
+  <button id="mono" type="button">mono</button>
 </main>
 <footer>
   <p class="tip">no sound? check the silent switch, then raise the volume.</p>
+  <p class="tip">only your LAN, no account, nothing leaves your network</p>
 </footer>
 <script>
 (function () {
@@ -130,9 +151,13 @@
   var tapEl = document.getElementById('tap');
   var fillEl = document.getElementById('fill');
   var pathEl = document.getElementById('path');
+  var peaksEl = document.getElementById('peaks');
+  var helpEl = document.getElementById('help');
+  var monoEl = document.getElementById('mono');
 
   var sid = null;
   var pc = null;
+  var session = null;      // this page's token: in the url and in localStorage
   var dc = null;
   var ac = null;           // the output context: plays both paths
   var master = null;       // everything that reaches the speakers goes through this
@@ -156,7 +181,10 @@
   var gotM = [];
   var shown = null;
   var shownStutter = null;
+  var shownMeter = null;
   var last = { audio: null, rtt: null };
+  var reconnecting = false;  // the page is asking again on its own
+  var reconnects = 0;        // times it came back without a scan
 
   // ---- helpers ------------------------------------------------------------
 
@@ -182,8 +210,9 @@
   // blocks playback, and one tap clears it for the rest of the session.
 
   function render() {
-    setMain(playing ? 'playing' : (blocked ? 'tap to start' : 'waiting for sound'));
-    tapEl.hidden = !blocked;
+    if (reconnecting) setMain('reconnecting');
+    else setMain(playing ? 'playing' : (blocked ? 'tap to start' : 'waiting for sound'));
+    tapEl.hidden = !blocked || reconnecting;
     if (!playing) fillEl.style.width = '0%';
   }
 
@@ -214,6 +243,9 @@
       // record hook: taps what is played, adds nothing to the output
       recNode = ac.createScriptProcessor(4096, 2, 2);
       recNode.onaudioprocess = function (e) {
+        // the meter reads the same samples that go to the speakers: two
+        // biquads and a running sum, no allocation and no work per block
+        meterBlock(e.inputBuffer.getChannelData(0), e.inputBuffer.getChannelData(1));
         if (!recording) return;
         recording[0].push(new Float32Array(e.inputBuffer.getChannelData(0)));
         recording[1].push(new Float32Array(e.inputBuffer.getChannelData(1)));
@@ -276,6 +308,10 @@
       bytes: 0,
       errors: 0,
       connected: false,
+      connecting: false,
+      stopped: false,
+      everConnected: false,
+      mono: false,
       startErrors: 0
     };
   }
@@ -296,10 +332,18 @@
       }
 
       if (pcm.frames >= n) {
+        var mono = pcm.mono;
         for (var i = 0; i < n; i++) {
           var at = pcm.head;
-          left[i] = pcm.left[at];
-          right[i] = pcm.right[at];
+          var l = pcm.left[at];
+          var r = pcm.right[at];
+          if (mono) {
+            var m2 = (l + r) * 0.5;
+            l = m2;
+            r = m2;
+          }
+          left[i] = l;
+          right[i] = r;
           pcm.head = (at + 1) & pcm.mask;
         }
         pcm.frames -= n;
@@ -338,22 +382,83 @@
     pcmNode.connect(master);
   }
 
+  // the stream can go away for a second (screen off, wifi, phone in a pocket)
+  // and come back on its own. the page asks again with the same session token:
+  // nothing to scan, nothing to tap. the buffer keeps running through it.
+  var TRIES = 12;
+  var streamAbort = null;
+
+  // a clean cut of the stream body. the harness uses it to check that the page
+  // comes back by itself, and a page that is closed uses it to let go.
+  function cutStream() {
+    if (streamAbort) {
+      try { streamAbort.abort(); } catch (e) {}
+    }
+  }
+  window.__cut = cutStream;
+
   async function startLossless() {
     if (!graph()) return;
     if (!pcmNode) pcmPlayer();
-    var res;
-    try {
-      res = await fetch('/pcm', { cache: 'no-store' });
-    } catch (e) {
-      return fallback('fetch failed');
-    }
-    if (!res.ok || !res.body) return fallback('http ' + res.status);
+    if (pcm.connecting) return;
+    pcm.connecting = true;
+    var attempt = 0;
 
-    pcm.connected = true;
-    var reader = res.body.getReader();
+    while (!pcm.stopped) {
+      var res = null;
+      streamAbort = typeof AbortController === 'function' ? new AbortController() : null;
+      try {
+        res = await fetch('/pcm', {
+          cache: 'no-store',
+          signal: streamAbort ? streamAbort.signal : undefined
+        });
+      } catch (e) {
+        res = null;
+      }
+
+      if (res && res.ok && res.body) {
+        if (pcm.everConnected) reconnects++;
+        pcm.everConnected = true;
+        attempt = 0;
+        reconnecting = false;
+        helpEl.hidden = true;
+        playing = true;
+        blocked = false;
+        render();
+        await readPcm(res.body);
+        pcm.connected = false;
+        if (pcm.stopped) break;
+      } else if (!pcm.everConnected) {
+        // it never worked on this page: use opus, as before
+        pcm.startErrors++;
+        pcm.connecting = false;
+        reconnecting = false;
+        return fallback('http ' + (res ? res.status : 'no answer'));
+      }
+
+      attempt++;
+      if (attempt > TRIES) break;
+      reconnecting = true;
+      render();
+      await sleep(Math.min(4000, 250 * Math.pow(1.6, attempt)));
+    }
+
+    pcm.connecting = false;
+    reconnecting = false;
+    playing = false;
+    render();
+    if (!pcm.stopped) {
+      setMain('no connection');
+      helpEl.hidden = false;
+    }
+  }
+
+  async function readPcm(body) {
+    var reader = body.getReader();
     var carry = new Uint8Array(0);
+    pcm.connected = true;
     try {
-      while (true) {
+      while (!pcm.stopped) {
         var r = await reader.read();
         if (r.done) break;
         var value = r.value;
@@ -374,10 +479,6 @@
     } catch (e) {
       pcm.errors++;
     }
-    pcm.connected = false;
-    pcm.running = false;
-    playing = false;
-    render();
   }
 
   function pushPcm(bytes) {
@@ -503,10 +604,11 @@
       var queued = pcm ? Math.round((pcm.frames / 48000) * 1000) : 0;
       draw(rtt, queued ? Math.round(out + queued) : null);
       drawStutter();
+      drawMeter();
       return;
     }
 
-    if (!pc) { draw(rtt, null); drawStutter(); return; }
+    if (!pc) { draw(rtt, null); drawStutter(); drawMeter(); return; }
 
     pc.getStats().then(function (report) {
       report.forEach(function (r) {
@@ -519,6 +621,7 @@
       var audio = Math.round(out + jb + dec + (rtt ? rtt / 2 : 0));
       draw(rtt, audio);
       drawStutter();
+      drawMeter();
       if (bytes > lastBytes && bytes > 0) {
         if (!playing && canStart()) { playing = true; blocked = false; render(); }
         else if (!playing) { blocked = true; render(); }
@@ -545,6 +648,102 @@
     shownStutter = text;
     stutterEl.hidden = false;
     stutterEl.textContent = text;
+  }
+
+  // ---- meter: peaks and short-term loudness --------------------------------
+  // BS.1770 style, no true peak and no gating: the two k-weighting stages on
+  // each channel, then 3 s of mean square, then -0.691 + 10 log10 of the sum.
+  // The numbers are read by the display timer, never computed in the clock.
+
+  var K1b0 = 1.53512485958697, K1b1 = -2.69169618940638, K1b2 = 1.19839281085285;
+  var K1a1 = -1.69065929318241, K1a2 = 0.73248077421585;
+  var K2b0 = 1.0, K2b1 = -2.0, K2b2 = 1.0;
+  var K2a1 = -1.99004745483398, K2a2 = 0.99007225036621;
+
+  var meterData = {
+    z: new Float64Array(16),      // 4 states x 4 filters
+    sums: new Float64Array(256),  // mean square of each 4096 frame block
+    at: 0,
+    filled: 0,
+    blockFrames: 4096,
+    peakL: 0,
+    peakR: 0,
+    peakLdb: -Infinity,
+    peakRdb: -Infinity,
+    lufs: -Infinity
+  };
+
+  function meterBlock(left, right) {
+    var n = left.length;
+    if (!n) return;
+    var z = meterData.z;
+    var pl = 0, pr = 0, sl = 0, sr = 0;
+    for (var i = 0; i < n; i++) {
+      var l = left[i];
+      var r = right[i];
+      var al = l < 0 ? -l : l;
+      var ar = r < 0 ? -r : r;
+      if (al > pl) pl = al;
+      if (ar > pr) pr = ar;
+
+      var y = K1b0 * l + K1b1 * z[0] + K1b2 * z[1] - K1a1 * z[2] - K1a2 * z[3];
+      z[1] = z[0]; z[0] = l; z[3] = z[2]; z[2] = y;
+      var l2 = K2b0 * y + K2b1 * z[4] + K2b2 * z[5] - K2a1 * z[6] - K2a2 * z[7];
+      z[5] = z[4]; z[4] = y; z[7] = z[6]; z[6] = l2;
+      sl += l2 * l2;
+
+      y = K1b0 * r + K1b1 * z[8] + K1b2 * z[9] - K1a1 * z[10] - K1a2 * z[11];
+      z[9] = z[8]; z[8] = r; z[11] = z[10]; z[10] = y;
+      var r2 = K2b0 * y + K2b1 * z[12] + K2b2 * z[13] - K2a1 * z[14] - K2a2 * z[15];
+      z[13] = z[12]; z[12] = y; z[15] = z[14]; z[14] = r2;
+      sr += r2 * r2;
+    }
+
+    // peaks fall back about 1 db per 85 ms block, so the number can be read
+    meterData.peakL = pl > meterData.peakL ? pl : meterData.peakL * 0.9;
+    meterData.peakR = pr > meterData.peakR ? pr : meterData.peakR * 0.9;
+    meterData.peakLdb = meterData.peakL > 0 ? 20 * Math.log10(meterData.peakL) : -Infinity;
+    meterData.peakRdb = meterData.peakR > 0 ? 20 * Math.log10(meterData.peakR) : -Infinity;
+
+    meterData.sums[meterData.at] = (sl + sr) / n;
+    meterData.blockFrames = n;
+    meterData.at = (meterData.at + 1) & 255;
+    if (meterData.filled < 256) meterData.filled++;
+  }
+
+  // the 3 s window, summed here: 36 additions every 700 ms, not on the clock
+  function shortTermLufs() {
+    var m = meterData;
+    if (!m.filled) return -Infinity;
+    var rate = (ac && ac.sampleRate) || 48000;
+    var want = Math.max(1, Math.ceil((3 * rate) / Math.max(1, m.blockFrames)));
+    if (want > m.filled) want = m.filled;
+    var sum = 0;
+    for (var k = 0; k < want; k++) sum += m.sums[(m.at - 1 - k) & 255];
+    var ms = sum / want;
+    return ms > 0 ? -0.691 + 10 * Math.log10(ms) : -Infinity;
+  }
+
+  function db(x) {
+    return isFinite(x) ? (x > 0 ? '+' : '') + x.toFixed(1) : '-inf';
+  }
+
+  function drawMeter() {
+    if (!meterData.filled) {
+      if (shownMeter !== 'wait') {
+        shownMeter = 'wait';
+        peaksEl.hidden = false;
+        peaksEl.textContent = 'peak — / — db · short-term — lufs';
+      }
+      return;
+    }
+    var lu = shortTermLufs();
+    meterData.lufs = lu;
+    var text = 'peak ' + db(meterData.peakLdb) + ' / ' + db(meterData.peakRdb) + ' db · short-term ' + db(lu) + ' lufs';
+    if (text === shownMeter) return;
+    shownMeter = text;
+    peaksEl.hidden = false;
+    peaksEl.textContent = text;
   }
 
   function label() {
@@ -682,6 +881,8 @@
   // audio without a gesture. one tap, then never again.
 
   async function boot() {
+    session = sessionToken();
+    publishSession(session);
     var override = new URLSearchParams(location.search).get('path');
     try {
       var info = await (await fetch('/api/info', { cache: 'no-store' })).json();
@@ -703,11 +904,53 @@
 
   function join() {
     if (sid) return;
-    post('/api/join', { role: 'receiver' }).then(function (j) {
+    post('/api/join', { role: 'receiver', sid: session }).then(function (j) {
       sid = j.sid;
       poll();
     }).catch(function () {});
   }
+
+  // ---- this page's token, and the mono button ------------------------------
+  // the token lives in the url and in localStorage, so the same page can ask
+  // for the stream again after a reconnect without a new scan.
+
+  function sessionToken() {
+    var q = new URLSearchParams(location.search).get('s');
+    if (q) { try { localStorage.setItem('spc-session', q); } catch (e) {} return q; }
+    var saved = null;
+    try { saved = localStorage.getItem('spc-session'); } catch (e) {}
+    if (saved) return saved;
+    var t = 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    try { localStorage.setItem('spc-session', t); } catch (e) {}
+    return t;
+  }
+
+  function publishSession(t) {
+    try {
+      var u = new URL(location.href);
+      if (u.searchParams.get('s') !== t) {
+        u.searchParams.set('s', t);
+        history.replaceState(null, '', u.toString());
+      }
+    } catch (e) {}
+  }
+
+  // mono sums the two channels in the player, so nothing else changes: no new
+  // handshake, no new buffer, and the sound never stops for it
+  function setMono(on) {
+    if (!pcm) return;
+    pcm.mono = !!on;
+    monoEl.textContent = pcm.mono ? 'mono on' : 'mono';
+    if (pcm.mono) monoEl.classList.add('on');
+    else monoEl.classList.remove('on');
+  }
+
+  monoEl.addEventListener('click', function () {
+    monoEl.blur();
+    setMono(!pcm.mono);
+  });
+
+  window.__setMono = setMono;
 
   tapEl.addEventListener('click', async function () {
     tapEl.blur();
@@ -740,6 +983,8 @@
       rtts: rtts.slice(),
       pcm: pcm ? {
         connected: pcm.connected,
+        connectedEver: pcm.everConnected,
+        mono: pcm.mono,
         queuedFrames: pcm.frames,
         queuedMs: Math.round((pcm.frames / 48000) * 1000),
         targetMs: Math.round((pcm.target / 48000) * 1000),
@@ -750,7 +995,16 @@
         startErrors: pcm.startErrors,
         lastError: pcm.lastError
       } : null,
-      lat: last
+      lat: last,
+      reconnecting: reconnecting,
+      reconnects: reconnects,
+      session: session,
+      help: !helpEl.hidden,
+      meter: {
+        peakLdb: meterData.peakLdb,
+        peakRdb: meterData.peakRdb,
+        lufs: shortTermLufs()
+      }
     };
   };
 
