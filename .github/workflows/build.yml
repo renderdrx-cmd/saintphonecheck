@@ -8,7 +8,7 @@ on:
 
 env:
   # the release this build feeds; bump it with the tag
-  VERSION: 0.4.0
+  VERSION: 0.5.0
 
 jobs:
   windows-x64:
@@ -55,7 +55,6 @@ jobs:
             "1. copy the folder saintphonecheck.vst3 into C:\Program Files\Common Files\VST3\",
             "2. start it in your daw, allow the firewall prompt for private networks",
             "3. open the editor and scan the qr code with the phone on the same wifi; the page says `waiting for sound`, then `playing`. tap `tap to start` only if it asks",
-            "4. no sound and the page says `playing`? check the silent switch, then the volume. if it says `reconnecting`, it comes back by itself; scan again only if it says to",
             "",
             "to remove it: delete saintphonecheck.vst3 from C:\Program Files\Common Files\VST3\"
           )
