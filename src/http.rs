@@ -17,26 +17,66 @@ pub static PAGE: &[u8] = include_bytes!("../tools/phone/index.html");
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-pub fn serve(listener: TcpListener, tx: UnboundedSender<Signal>, shared: Arc<Shared>) {
+/// The wait a client may take before a write is given up. A phone that stops
+/// reading must not pin its connection thread.
+const WRITE_TIMEOUT: Duration = Duration::from_millis(500);
+
+pub fn serve(
+    listener: TcpListener,
+    tx: UnboundedSender<Signal>,
+    shared: Arc<Shared>,
+) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("spc-http".into())
-        .spawn(move || loop {
-            if shared.stopped() {
-                break;
-            }
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    let tx = tx.clone();
-                    let shared = shared.clone();
-                    std::thread::Builder::new()
-                        .name("spc-conn".into())
-                        .spawn(move || handle(stream, tx, shared))
-                        .ok();
+        .spawn(move || {
+            loop {
+                if shared.stopped() {
+                    break;
                 }
-                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let tx = tx.clone();
+                        let shared = shared.clone();
+                        std::thread::Builder::new()
+                            .name("spc-conn".into())
+                            .spawn(move || {
+                                // the socket is registered, so a stop can shut it
+                                // down and wake this thread out of a read
+                                let guard = stream
+                                    .try_clone()
+                                    .ok()
+                                    .map(|clone| ConnGuard::new(shared.clone(), clone));
+                                handle(stream, tx, shared);
+                                drop(guard);
+                            })
+                            .ok();
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
             }
+            // the listener dies with this thread, so accept cannot keep it alive
+            drop(listener);
         })
-        .ok();
+        .expect("http thread")
+}
+
+/// One open connection, counted for as long as its thread runs.
+struct ConnGuard {
+    shared: Arc<Shared>,
+    id: u64,
+}
+
+impl ConnGuard {
+    fn new(shared: Arc<Shared>, socket: TcpStream) -> Self {
+        let id = shared.open_conn(socket);
+        Self { shared, id }
+    }
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.shared.close_conn(self.id);
+    }
 }
 
 fn reply(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) {
@@ -165,13 +205,14 @@ fn pcm(mut stream: TcpStream, shared: &Arc<Shared>) {
         shared.pcm_clients.lock().unwrap().retain(|(cid, _)| *cid != id);
         return;
     }
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
 
     loop {
         if shared.stopped() {
             break;
         }
-        match rx.recv_timeout(Duration::from_secs(2)) {
+        // a short wait, so a stop is seen at once even when no audio flows
+        match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(chunk) => {
                 if stream.write_all(&chunk).is_err() {
                     break;
