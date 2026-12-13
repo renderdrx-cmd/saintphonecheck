@@ -1,12 +1,11 @@
-// Feature check: the meter, the mono button, two phones at once, a reconnect
-// after the stream is cut, and the delay behind it all.
+// Feature check: the mono button, two phones at once, a reconnect after the
+// stream is cut, and the delay behind it all.
 //
 // One or more pages against the real engine, headless:
 //
 //   PAGES=2 STALL=120 MONO_AT=8 SECONDS=25 node tools/quality/features.mjs
 //   PAGES=2 STALL=200 MONO_AT=8 FLOOR=60 node tools/quality/features.mjs
 //   OFFLINE_AT=7 OFFLINE_FOR=4 SECONDS=22 node tools/quality/features.mjs
-//   SOURCE=sine node tools/quality/features.mjs        # reads the meter numbers
 //
 // The page counts its own gaps: stutters (queue empty) + overruns (queue full).
 
@@ -84,7 +83,6 @@ if (!started) {
 }
 
 const states = phones.map(() => new Set());
-const meters = phones.map(() => []);
 const buffers = phones.map(() => []);
 const queues = phones.map(() => []);
 const t0 = Date.now();
@@ -138,7 +136,6 @@ while ((Date.now() - t0) / 1000 < SECONDS) {
   all.forEach((m, i) => {
     if (!m) return;
     states[i].add(m.state);
-    if (m.meter) meters[i].push(m.meter);
     if (m.pcm) {
       buffers[i].push(m.pcm.targetMs);
       queues[i].push(m.pcm.queuedMs);
@@ -173,15 +170,6 @@ const report = {
   offlineFor: OFFLINE_AT > 0 ? OFFLINE_FOR : 0,
   phones: final.map((m, i) => {
     const seen = Array.from(states[i]);
-    // the last third of the meter samples: steady state
-    const tail = meters[i].slice(Math.floor(meters[i].length * 0.6));
-    const lufs = tail.map((x) => x.lufs).filter((x) => Number.isFinite(x));
-    const peakL = tail.map((x) => x.peakLdb).filter((x) => Number.isFinite(x));
-    const peakR = tail.map((x) => x.peakRdb).filter((x) => Number.isFinite(x));
-    lufs.sort((a, b) => a - b);
-    peakL.sort((a, b) => a - b);
-    peakR.sort((a, b) => a - b);
-    const med = (a) => (a.length ? +a[Math.floor(a.length / 2)].toFixed(2) : null);
     return {
       index: i,
       state: m && m.state,
@@ -210,8 +198,7 @@ const report = {
             Math.floor(queues[i].slice(Math.floor(queues[i].length * 0.6)).length / 2)
           ]
         : null,
-      meter: { peakLdb: med(peakL), peakRdb: med(peakR), lufs: med(lufs) },
-      meterSamples: lufs.length,
+      wake: m && m.wake,
       text: m && m.text,
     };
   }),
