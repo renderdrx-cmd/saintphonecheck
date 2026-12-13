@@ -15,6 +15,8 @@ python3 tools/quality/analyze.py docs/quality/source.wav \
     docs/quality/page-received.wav --kbps 3072
 tools/quality/gaprun.sh                                   # the 60 s runs at each host rate
 tools/quality/features.sh                                 # meter, mono, two phones, reconnect
+tools/quality/features.sh PHASE=hard                      # the 200 ms block every second
+FLOOR=50 tools/quality/features.sh PHASE=hard             # the same at a lower floor
 ```
 
 `tools/quality/analyze.py` finds the capture inside the source with a real cross
@@ -48,9 +50,76 @@ report, the numbers, the pictures and the feature runs are here.
 | `features/feat-48000.json` | two phones, 120 ms block every second, mono on phone 0 |
 | `features/feat-44100.json` | the same at a 44.1 khz host rate |
 | `features/feat-96000.json` | the same at a 96 khz host rate |
+| `features/hard-48000.json` | two phones, a 200 ms block every second, floor 60 ms |
+| `features/hard-44100.json` | the same at a 44.1 khz host rate |
+| `features/hard-96000.json` | the same at a 96 khz host rate |
 | `features/reconnect.json` | the stream cut at 7 s, then nothing but the page itself |
 | `features/meter.json` | the meter against a -20 dbfs sine in one channel |
 | `features/meter-stereo.json` | the meter against the same sine in both channels |
+
+## 0.5.0: the delay, and the floor under it
+
+the delay on the lossless path is four things: the audio in the jitter buffer,
+the wire, what the browser adds after the queue, and (on the opus path only) its
+own jitter buffer and decode. the harness reads each one from the page, so the
+sum is measured, not guessed. one page of the 48 khz run, two phones open:
+
+| part | how it is measured | 0.4.0 | 0.5.0 |
+| --- | --- | --- | --- |
+| buffer floor | the page's `target` | 120 ms | **60 ms** |
+| audio queued at the sample | `queuedMs` | 161–232 ms | 72–109 ms |
+| wire, one way | half of one http round trip to `/api/info` | 1–10 ms | 4–10 ms |
+| what the browser adds | `baseLatency` + `outputLatency` | 42 ms | 42 ms (10 + 32, chrome headless here) |
+| **total the page reports** | queued + browser | — (the old line showed the queue only) | **91–153 ms** |
+| opus path | its own webrtc jitter buffer + decode | not measurable here | not measurable here |
+
+the 42 ms of browser output is from this vm's chromium. a phone adds its own
+output latency on top; that part the page cannot remove and this report does
+not claim to know it.
+
+### the floor scan
+
+same harness, two pages at once, mono pressed on page 0, 25 s per run, the
+injected block every second. `FLOOR=` asks the page for a lower floor; the
+default is the floor that ships.
+
+| floor | 120 ms block: 48 / 44.1 / 96 khz | 200 ms block: 48 / 44.1 / 96 khz |
+| --- | --- | --- |
+| 80 ms | 0 / 0 / 0 gaps | 0 / 0 / 0 gaps |
+| 60 ms | 0 / 0 / 0 gaps (run twice) | 0 / 0 / 0 gaps (run twice) |
+| 50 ms | 0 / **1** / 0 gaps | 0 / 0 / 0 gaps |
+| 40 ms | 0 / **1** / 0 gaps | 0 / **1** / 0 gaps |
+
+zero gaps means the page's own counter (`stutters + overruns`) stayed at 0 for
+the whole run. the break point is at 44.1 khz, where the resampler hands over
+chunks of its own size: 50 ms already drops one block there, 40 ms drops one in
+both cases, and 60 ms held in every run, twice.
+
+**so 60 ms is the new default**, and 50 ms is where the line breaks. the floor
+is not split per path: opus does not use this buffer, it has its own webrtc
+jitter buffer with a 60 ms target, so there is nothing to lower there.
+
+### the hard case, with the shipped default
+
+the 200 ms block every second is a phone on a busy wifi: the page gets no main
+thread for 200 ms, then catches up in one burst.
+
+| host rate | phone | gaps | buffer settled | queued | browser | total |
+| --- | --- | --- | --- | --- | --- | --- |
+| 48 000 hz | 0 | 0 | 60 ms | 95 ms | 42 ms | 148 ms |
+| 48 000 hz | 1 | 0 | 60 ms | 99 ms | 42 ms | 138 ms |
+| 44 100 hz | 0 | 0 | 70 ms | 37 ms | 42 ms | 91 ms |
+| 44 100 hz | 1 | 0 | 400 ms | 40 ms | 42 ms | 77 ms |
+| 96 000 hz | 0 | 0 | 60 ms | 101 ms | 42 ms | 123 ms |
+| 96 000 hz | 1 | 0 | 60 ms | 83 ms | 42 ms | 115 ms |
+
+at 44.1 khz the target climbed (to 70 ms on one page, to its 400 ms ceiling on
+the other) instead of dropping a block: the growth rule did its job.
+
+what a 60 ms floor costs when the line really goes away: in the reconnect run
+the new buffer repeated its block twice over the 4 s cut (2 gaps) where 120 ms
+repeated it once. that is the trade the floor makes, and it is why the counter
+is on the page.
 
 ## numbers, lossless path (default since 0.2.0)
 
@@ -66,7 +135,7 @@ report, the numbers, the pictures and the feature runs are here.
 | gaps (runs of exact silence ≥ 256 samples) | 0 |
 | gaps per 10 s | 0 |
 | stutter counter on the page | 0 |
-| jitter buffer when settled | 120 ms (its floor) |
+| jitter buffer when settled | 60 ms (its floor, since 0.5.0) |
 
 82 db is the limit of a 16 bit capture: the samples are the same numbers, and the
 residue is one lsb of rounding in the wav writer, not a codec. there is no
@@ -87,7 +156,9 @@ one browser per run, page against the engine, `tools/quality/gaprun.sh`,
 the last row is the important one. `STALL=120` stops the page's own thread for
 120 ms once a second, which is what a phone on wifi does to its network reader.
 the audio clock reads from a queue it does not share, so the run plays on and the
-counter stays at 0. the resampler has the same guarantee in a unit test:
+counter stays at 0. the buffer column is from 0.4.0; the 0.5.0 runs repeat the
+same shape at a 60 ms floor and are above. the resampler has the same guarantee
+in a unit test:
 
 ```
 cargo test --no-default-features --lib
@@ -118,6 +189,9 @@ lost a block when mono was switched on.
 
 the meter numbers above are from the music source, so only the equality and the
 sanity of the range matter. the meter is checked against a known signal below.
+these runs were made with 0.4.0 and its 120 ms floor; the 0.5.0 runs of the same
+shape are in the floor scan above and in `features/feat-*` and
+`features/hard-*`, all with 0 gaps.
 
 ## the meter against the reference sine
 
@@ -140,7 +214,8 @@ left channel only:
 that 3 lu difference is not an error. BS.1770 adds the channels up, so a sine in
 both channels is 3 lu louder than the same sine in one channel. the -23.0 lufs
 reference in the standard is the one-channel case, and the meter hits it within
-0.01 lu.
+0.01 lu. since 0.5.0 the peak holds until the display reads it, so a steady sine
+reads its true peak and not a decayed value.
 
 ## reconnect without a new scan
 
@@ -152,7 +227,7 @@ tap, no reload.
 | --- | --- |
 | state while cut | `reconnecting`, then `playing` again |
 | reconnects without a scan | 1 |
-| gaps for the whole 24 s run | 1 |
+| gaps for the whole 24 s run | 1 at a 120 ms floor, 2 at 60 ms |
 | buffer after the cut | grew to its 400 ms ceiling, then shrank again |
 | session token | in the url (`?s=`) and in localStorage |
 
@@ -179,9 +254,9 @@ machine with a sound card to capture the opus path the same way
 ## what still differs from the source, and why
 
 - **lossless path**: nothing, sample for sample, as long as no chunk is lost. the
-  page holds at least 120 ms in front of the audio clock. if the queue ever
-  empties it repeats the last block with a fade and counts a stutter; if it ever
-  fills it drops the oldest audio and counts an overrun.
+  page holds at least 60 ms in front of the audio clock since 0.5.0. if the queue
+  ever empties it repeats the last block with a fade and counts a stutter; if it
+  ever fills it drops the oldest audio and counts an overrun.
 - **mono** sums the two channels at 0.5 each in the player, after the jitter
   buffer. the stream, the buffer and the counters do not change.
 - **the meter** reads the samples that go to the speakers, so it shows what the
