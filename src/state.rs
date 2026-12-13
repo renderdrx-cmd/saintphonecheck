@@ -3,6 +3,8 @@
 
 use std::collections::VecDeque;
 use std::net::{Shutdown, TcpStream};
+
+use bytes::Bytes;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -88,6 +90,90 @@ impl Report {
     }
 }
 
+/// One `/pcm` listener: a bounded ring of chunks. The stream thread pushes and
+/// never waits. A page that stops reading loses its oldest audio at once, so no
+/// listener is ever handed seconds of old mix: not after a reload, not after a
+/// hidden tab, not on a slow socket.
+pub struct PcmSink {
+    queue: Mutex<VecDeque<(Bytes, u32)>>,
+    cv: Condvar,
+    frames: AtomicU64,
+    closed: AtomicBool,
+}
+
+/// How much audio one listener may hold when it reads slower than the stream:
+/// 40 ms. The pump sends every 2 ms, so that is at most 20 chunks. Small on
+/// purpose: this ring covers the write jitter of a socket, not a phone's jitter
+/// buffer, and a bigger one would become the delay it is meant to prevent.
+pub const PCM_HOLD_FRAMES: u64 = 48_000 * 40 / 1000;
+
+impl PcmSink {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            queue: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+            frames: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    /// Add one chunk and return the frames dropped from the oldest end to make
+    /// room. It never blocks, so a slow reader cannot hold up the stream thread.
+    pub fn push(&self, chunk: Bytes, frames: u32) -> u64 {
+        let mut dropped = 0u64;
+        if let Ok(mut queue) = self.queue.lock() {
+            let mut held = self.frames.load(Ordering::Relaxed);
+            while !queue.is_empty() && held + frames as u64 > PCM_HOLD_FRAMES {
+                if let Some((_, old)) = queue.pop_front() {
+                    held -= old as u64;
+                    dropped += old as u64;
+                }
+            }
+            queue.push_back((chunk, frames));
+            self.frames.store(held + frames as u64, Ordering::Relaxed);
+        }
+        self.cv.notify_all();
+        dropped
+    }
+
+    /// Wait at most `wait` for one chunk.
+    pub fn take(&self, wait: Duration) -> Option<Bytes> {
+        let queue = self.queue.lock().ok()?;
+        let mut queue = if queue.is_empty() && !self.is_closed() {
+            match self.cv.wait_timeout(queue, wait) {
+                Ok((guard, _)) => guard,
+                Err(poisoned) => poisoned.into_inner().0,
+            }
+        } else {
+            queue
+        };
+        match queue.pop_front() {
+            Some((chunk, frames)) => {
+                let held = self.frames.load(Ordering::Relaxed);
+                self.frames
+                    .store(held.saturating_sub(frames as u64), Ordering::Relaxed);
+                Some(chunk)
+            }
+            None => None,
+        }
+    }
+
+    /// The session is over: a thread that waits for a chunk wakes at once.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.cv.notify_all();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
+    }
+
+    /// Frames of audio held for this listener right now.
+    pub fn frames(&self) -> u64 {
+        self.frames.load(Ordering::Relaxed)
+    }
+}
+
 /// A message from the http server to the streaming thread.
 pub enum Signal {
     Joined(Arc<PhoneLink>),
@@ -117,8 +203,8 @@ pub struct Shared {
     pub report: Report,
     /// send the mix as raw pcm (default) or as opus
     pub lossless: AtomicBool,
-    /// open `/pcm` listeners, with the id used to remove them again
-    pub pcm_clients: Mutex<Vec<(u64, std::sync::mpsc::SyncSender<bytes::Bytes>)>>,
+    /// open `/pcm` listeners, each with its own bounded ring
+    pub pcm_clients: Mutex<Vec<(u64, Arc<PcmSink>)>>,
     /// pcm chunks sent to listeners, and chunks dropped because one fell behind
     pub pcm_sent: AtomicU64,
     pub pcm_dropped: AtomicU64,
@@ -192,6 +278,9 @@ impl Shared {
     /// once with `Disconnected` instead of waiting out its timeout.
     pub fn drop_pcm_clients(&self) {
         if let Ok(mut clients) = self.pcm_clients.lock() {
+            for (_, sink) in clients.iter() {
+                sink.close();
+            }
             clients.clear();
         }
     }
