@@ -1,0 +1,32 @@
+name: assemble
+
+# one-shot: joins the upload parts of the phone page into tools/phone/index.html,
+# checks the result against the page's blob hash, then removes the parts
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  join:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: join the page from its parts
+        run: |
+          set -euo pipefail
+          cd tools/phone
+          { cat .part1; printf '\n'; cat .part2; tail -c +2 .part3; cat .part4; } > index.html
+          wc -c index.html
+          sha=$(git hash-object index.html)
+          echo "page $sha"
+          test "$sha" = "79a3cca8497df39d6d4111427b7e240b8ab7f15a"
+          cd ../..
+          git rm -q tools/phone/.part1 tools/phone/.part2 tools/phone/.part3 tools/phone/.part4
+          git config user.name lu
+          git config user.email renderdrx@gmail.com
+          git add tools/phone/index.html
+          git commit -m "0.6.3: phone page"
+          git push
