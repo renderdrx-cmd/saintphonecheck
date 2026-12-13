@@ -1,11 +1,11 @@
 # saintphonecheck
 
-a vst3 plug-in for windows x64 that sends the stereo mix of the daw to a phone
-on the same network. the phone opens a page over the local network, taps once
-(only if the browser asks), and hears the mix. no app, no account, nothing
-leaves the lan.
+a vst3 plug-in for windows x64 and macos (apple silicon and intel) that sends
+the stereo mix of the daw to a phone on the same network. the phone opens a page
+over the local network, taps once (only if the browser asks), and hears the mix.
+no app, no account, nothing leaves the lan.
 
-version 0.5.3.
+version 0.6.0.
 
 ## what it does
 
@@ -20,6 +20,25 @@ version 0.5.3.
   `tools/phone/index.html`.
 - only your LAN, no account, nothing leaves your network. the page says so, and
   the plug-in makes no request to anything outside your network.
+
+## what 0.6.0 adds
+
+- **a macos build.** `saintphonecheck-0.6.0-macos.zip` holds one universal
+  `saintphonecheck.vst3`: apple silicon (arm64) and intel (x86_64) in the same
+  bundle, so the same file works on both. fl studio, ableton, bitwig, reaper and
+  the rest load it as a normal vst3. this workspace has no mac, so the bundle is
+  compiled, signed and checked by the github actions macos runner, not by hand
+  here.
+- **it has no apple developer signature.** there is no apple developer account
+  and no paid certificate, so the bundle is only ad-hoc signed (`codesign
+  --sign -`). that is enough for macos to load it, but gatekeeper still treats
+  the download as an app from an unknown developer. the install section below
+  says how to get past that once.
+- **the phone part is the same on a mac.** same wlan, same qr code, same small
+  page, same `?s=` code in the address. the page is served by the plug-in
+  itself, so nothing else is needed.
+- **nothing moved on windows.** same dll, same behaviour, same editor, same
+  page, same `?s=` code. the windows job in the build is unchanged.
 
 ## what 0.5.3 fixes
 
@@ -201,7 +220,7 @@ the break point is below it: 50 ms already drops a block at a 44.1 khz host
 rate, and 40 ms drops one in both cases. the floor is not lowered for opus: that
 path does not use this buffer at all.
 
-## install
+## install on windows
 
 1. copy `saintphonecheck.vst3` into `C:\Program Files\Common Files\VST3\`.
 2. open it in the daw as an insert on the master or on any stereo track.
@@ -215,19 +234,46 @@ path does not use this buffer at all.
 5. no sound and the page says `playing`? check the silent switch on the side of
    the phone, then raise the volume.
 
+## install on macos
+
+1. unzip `saintphonecheck-0.6.0-macos.zip`.
+2. copy `saintphonecheck.vst3` into `~/Library/Audio/Plug-Ins/VST3/` for your own
+   user, or into `/Library/Audio/Plug-Ins/VST3/` to install it for every user on
+   the mac (that one asks for an admin password). in the finder, `go` → `go to
+   folder` takes you there.
+3. gatekeeper: the plug-in has no apple developer signature, only an ad-hoc one,
+   so macos may say it cannot be opened. do one of these once:
+   - in the finder, right-click (or ctrl-click) `saintphonecheck.vst3`, pick
+     `open`, then confirm;
+   - or open the terminal and run
+     `xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/saintphonecheck.vst3`
+     (use the `/Library/...` path when it is installed for every user).
+4. rescan the vst3 folder in the daw (in fl studio: options → manage plugins →
+   find more plugins). the plug-in is called `saintphonecheck`, vendor `saint`.
+5. the rest is the same as on windows: load it as an insert on the master or on
+   any stereo track, allow the incoming connection if macos asks for it, open the
+   editor and scan the qr code with a phone on the same wlan. the address carries
+   the same `?s=` code, whatever the computer is.
+
+the quarantine flag comes from the downloaded zip, so the `xattr` line has to
+point at `saintphonecheck.vst3` where it sits after you copy it.
+
 if the sound drops out, look at the small line under the latency: it reads
 `stutter: n` and `buffer: n ms`. send that number with the report.
 
 the phone and the computer must be on the same network, and the network must
 allow the two devices to talk to each other (guest wifi often does not).
 
-## what only saint can test on his own pc
+## what only saint can test on his own machines
 
-this workspace has no windows machine, no sound card, no phone and no wifi. these
-are the parts that need his machine and his ears:
+this workspace has no windows machine, no mac, no sound card, no phone and no
+wifi. these are the parts that need his machines and his ears:
 
-- the plug-in in fl studio: does it load, does the editor open, does the qr code
-  scan, is the phone count right when two phones are open.
+- the plug-in in fl studio on windows: does it load, does the editor open, does
+  the qr code scan, is the phone count right when two phones are open.
+- the plug-in in fl studio on macos, on apple silicon and on intel: does the
+  vst3 show up after a rescan, does it load, does the editor open, does the qr
+  code scan, and does the phone reach the plug-in through the mac firewall.
 - the real firewall prompt on the first start, and whether the phone reaches the
   plug-in on his network.
 - a real iphone or android: the silent switch, one tap on ios, the meter and the
@@ -242,8 +288,17 @@ are the parts that need his machine and his ears:
 cargo build --release --features plugin
 ```
 
-the github actions workflow builds the windows x64 bundle and uploads
-`saintphonecheck-windows-x64` (the zip and the unpacked `.vst3` folder).
+the github actions workflow builds two bundles and uploads them as artifacts:
+
+- `saintphonecheck-windows-x64` — the windows x64 zip and the unpacked `.vst3`
+  folder.
+- `saintphonecheck-macos` — the universal macos `.vst3` bundle and the zip. a
+  macos runner compiles both architectures (`aarch64-apple-darwin` and
+  `x86_64-apple-darwin`), joins them with `lipo`, writes `Contents/Info.plist`
+  and `Contents/PkgInfo`, and signs the bundle ad-hoc.
+
+the release assets are `saintphonecheck-<version>-windows-x64.zip` and
+`saintphonecheck-<version>-macos.zip`, each with a `.sha256` file next to it.
 
 ## development tools
 
@@ -293,6 +348,10 @@ not tested:
 - the windows firewall prompt.
 - the editor drawing the phone count on windows, since the editor needs a
   graphics library this vm does not have.
+- the macos build in a mac daw: ci compiles, packages and signs it on a macos
+  runner and checks the architecture, the plist and the signature, but nobody
+  here has a mac, a mac daw or a mac audio device, so it was never loaded in fl
+  studio on macos.
 
 ## license
 
