@@ -1,0 +1,42 @@
+{
+  "listeners": 2,
+  "phonesReported": 2,
+  "path": "lossless",
+  "seconds": 25.29,
+  "stallMs": 120,
+  "offlineAt": 0,
+  "phones": [
+    {
+      "index": 0,
+      "gaps": 0,
+      "targetMs": 60,
+      "targetMaxMs": 60,
+      "queueSettledMs": 98,
+      "queueMedMs": 96,
+      "rttMs": 1.6,
+      "totalMs": 132,
+      "line": "latency: 132 ms total · 2 ms rtt",
+      "grows": {
+        "repeat": 0,
+        "shrink": 0,
+        "setup": 1
+      }
+    },
+    {
+      "index": 1,
+      "gaps": 0,
+      "targetMs": 60,
+      "targetMaxMs": 60,
+      "queueSettledMs": 99,
+      "queueMedMs": 104,
+      "rttMs": 12,
+      "totalMs": 140,
+      "line": "latency: 140 ms total · 12 ms rtt",
+      "grows": {
+        "repeat": 0,
+        "shrink": 0,
+        "setup": 1
+      }
+    }
+  ]
+}

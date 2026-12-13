@@ -60,7 +60,13 @@ for p in d['phones']:
     print(f"    floor {p.get('floorMs')} ms  queued {d.get('queuedMs')} ms  buffer {d.get('bufferMs')} ms"
           f"  device {d.get('deviceMs')} ms (base {d.get('baseMs')}, out {d.get('outputMs')})"
           f"  wire {d.get('wireMs')} ms  rtt {d.get('rttMs')} ms  total {d.get('totalMs')} ms")
-    print(f"    line: {p.get('text')}")
+    print(f"    line: {p.get('text')}  ctx {p.get('ctxRate')} hz  grows {p.get('grows')}")
+    print(f"    target settled {p.get('bufferSettled')} ms  max {p.get('bufferMax')} ms"
+          f"  queue settled {p.get('queueSettled')} ms  median {p.get('queueMed')} ms")
+    for e in (p.get('events') or [])[:12]:
+      print(f"      {e['atMs']} ms: {e['why']} -> target {e['targetMs']} ms, queue {e['queueMs']} ms")
+    if len(p.get('events') or []) > 12:
+      print(f"      ... {len(p.get('events')) - 12} more")
     print(f"    meter peak {p['meter']['peakLdb']} / {p['meter']['peakRdb']} db  short-term {p['meter']['lufs']} lufs  ({p['meterSamples']} samples)")
     print(f"    states seen: {', '.join(p['states'])}")
 PY

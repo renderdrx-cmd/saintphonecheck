@@ -1,0 +1,26 @@
+{
+  "listeners": 1,
+  "phonesReported": 1,
+  "path": "lossless",
+  "seconds": 24.38,
+  "stallMs": 0,
+  "offlineAt": 7,
+  "phones": [
+    {
+      "index": 0,
+      "gaps": 2,
+      "targetMs": 60,
+      "targetMaxMs": 100,
+      "queueSettledMs": 40,
+      "queueMedMs": 36,
+      "rttMs": 7.7,
+      "totalMs": 85,
+      "line": "latency: 85 ms total · 8 ms rtt",
+      "grows": {
+        "repeat": 2,
+        "shrink": 5,
+        "setup": 1
+      }
+    }
+  ]
+}

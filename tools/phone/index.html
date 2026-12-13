@@ -281,8 +281,8 @@
 
   // ---- lossless path: raw f32 pcm over one plain http body ----------------
   // 48 khz stereo, little endian, no header. a jitter buffer sits between the
-  // network and the audio clock. it starts at its floor, grows when the queue
-  // gets thin, shrinks slowly when the line has been calm for a while, and the
+  // network and the audio clock. it starts at its floor, grows at once when it
+  // has to repeat a block, shrinks slowly when the line has been calm, and the
   // player never stops: a thin queue repeats the last block and fades it out,
   // and the clock keeps running.
 
@@ -309,6 +309,17 @@
       floor: FLOOR,     // 60 ms by default: measured, see docs/quality
       ceil: 19200,      // 400 ms: the ceiling, never above it
       sinceGrow: 0,     // frames since the last growth, for the calm rule
+      clock: 0,         // frames taken out so far: the event log's clock
+      grows: { repeat: 0, shrink: 0, setup: 0 },
+      // the rule's own log, in fixed arrays so the audio callback never
+      // allocates. reason: 0 repeat, 1 shrink, 2 setup.
+      events: {
+        why: new Uint8Array(32),
+        target: new Uint32Array(32),
+        queue: new Uint32Array(32),
+        clock: new Float64Array(32),
+        n: 0
+      },
       lastL: new Float32Array(1024),
       lastR: new Float32Array(1024),
       fade: 0,
@@ -326,6 +337,20 @@
       mono: false,
       startErrors: 0
     };
+  }
+
+  // one line per grow or shrink: what fired, the target and the queue after
+  // it, and the frame clock. writes numbers into fixed arrays only.
+  function noteGrow(q, why) {
+    var i = q.events.n % 32;
+    q.events.why[i] = why;
+    q.events.target[i] = q.target;
+    q.events.queue[i] = q.frames;
+    q.events.clock[i] = q.clock;
+    q.events.n++;
+    if (why === 0) q.grows.repeat++;
+    else if (why === 1) q.grows.shrink++;
+    else q.grows.setup++;
   }
 
   function pcmPlayer() {
@@ -359,26 +384,26 @@
           pcm.head = (at + 1) & pcm.mask;
         }
         pcm.frames -= n;
+        pcm.clock += n;
         pcm.lastL.set(n <= 1024 ? left : left.subarray(0, 1024));
         pcm.lastR.set(n <= 1024 ? right : right.subarray(0, 1024));
         pcm.starved = false;
         pcm.fade = 0;
 
-        // keep at least half the target in hand, and grow the target if not
-        if (pcm.frames < pcm.target >> 1) {
-          pcm.target = Math.min(pcm.ceil, pcm.target + 480);
+        pcm.sinceShrink += n;
+        pcm.sinceGrow += n;
+        // the target moves only on real events now: a repeated block raises it
+        // at once (below), and 5 s without one let it come back to the floor.
+        // until 0.5.2 the rule here also grew it by 10 ms on every block whose
+        // queue was below half of the *target*: one dip raised the target, the
+        // bar rose with it, and the target ran to the 400 ms ceiling while the
+        // queue stayed at 25 ms and no block was dropped. growing it there
+        // never added audio either, it only pushed the start further out.
+        if (pcm.sinceShrink >= 14400 && pcm.sinceGrow >= 240000 && pcm.target > pcm.floor) {
+          // a target far above the queue is not describing the line any more
+          pcm.target = Math.max(pcm.floor, pcm.target - (pcm.target > pcm.frames + 2400 ? 960 : 240));
           pcm.sinceShrink = 0;
-          pcm.sinceGrow = 0;
-        } else {
-          pcm.sinceShrink += n;
-          pcm.sinceGrow += n;
-          // shrink only on a line that has been calm for 5 s after the last
-          // growth, and only when 100 ms are spare. a line that grows every
-          // second never shrinks, which is the point.
-          if (pcm.sinceShrink >= 14400 && pcm.sinceGrow >= 240000 && pcm.frames > pcm.target + 4800) {
-            pcm.target = Math.max(pcm.floor, pcm.target - 240);
-            pcm.sinceShrink = 0;
-          }
+          noteGrow(pcm, 1);
         }
         return;
       }
@@ -392,6 +417,7 @@
         pcm.target = Math.min(pcm.ceil, pcm.target + 2400);
         pcm.sinceGrow = 0;
         pcm.sinceShrink = 0;
+        noteGrow(pcm, 0);
       }
       for (var j = 0; j < n; j++) {
         var g = pcm.fade > 0 ? pcm.fade / n : 0;
@@ -401,6 +427,7 @@
       }
     };
     pcmNode.connect(master);
+    noteGrow(pcm, 2);
   }
 
   // the stream can go away for a second (screen off, wifi, phone in a pocket)
@@ -1042,6 +1069,7 @@
       state: mainEl.textContent,
       text: latEl.textContent,
       path: path,
+      ctxRate: ac ? ac.sampleRate : null,
       bytes: lastBytes,
       playing: playing,
       blocked: blocked,
@@ -1063,7 +1091,26 @@
         bytes: pcm.bytes,
         errors: pcm.errors,
         startErrors: pcm.startErrors,
-        lastError: pcm.lastError
+        lastError: pcm.lastError,
+        grows: {
+          repeat: pcm.grows.repeat,
+          shrink: pcm.grows.shrink,
+          setup: pcm.grows.setup
+        },
+        events: (function () {
+          var out = [];
+          var first = Math.max(0, pcm.events.n - 32);
+          for (var i = first; i < pcm.events.n; i++) {
+            var k = i % 32;
+            out.push({
+              atMs: Math.round(pcm.events.clock[k] / 48),
+              why: ['repeat', 'shrink', 'setup'][pcm.events.why[k]],
+              targetMs: Math.round(pcm.events.target[k] / 48),
+              queueMs: Math.round(pcm.events.queue[k] / 48)
+            });
+          }
+          return out;
+        })()
       } : null,
       lat: last,
       delay: {

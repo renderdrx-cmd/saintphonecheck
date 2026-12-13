@@ -84,6 +84,7 @@ if (!started) {
 const states = phones.map(() => new Set());
 const meters = phones.map(() => []);
 const buffers = phones.map(() => []);
+const queues = phones.map(() => []);
 const t0 = Date.now();
 let stalled = false;
 let monoDone = false;
@@ -136,7 +137,10 @@ while ((Date.now() - t0) / 1000 < SECONDS) {
     if (!m) return;
     states[i].add(m.state);
     if (m.meter) meters[i].push(m.meter);
-    if (m.pcm) buffers[i].push(m.pcm.targetMs);
+    if (m.pcm) {
+      buffers[i].push(m.pcm.targetMs);
+      queues[i].push(m.pcm.queuedMs);
+    }
   });
   await sleep(500);
 }
@@ -184,6 +188,9 @@ const report = {
       reconnecting: m && m.reconnecting,
       reconnects: m && m.reconnects,
       help: m && m.help,
+      ctxRate: m && m.ctxRate,
+      grows: m && m.pcm ? m.pcm.grows : null,
+      events: m && m.pcm ? m.pcm.events : null,
       gaps: m && m.pcm ? m.pcm.stutters + m.pcm.overruns : null,
       stutters: m && m.pcm ? m.pcm.stutters : null,
       overruns: m && m.pcm ? m.pcm.overruns : null,
@@ -192,6 +199,13 @@ const report = {
       delay: m && m.delay ? m.delay : null,
       bufferSettled: buffers[i].length
         ? buffers[i][buffers[i].length - 1]
+        : null,
+      bufferMax: buffers[i].length ? Math.max(...buffers[i]) : null,
+      queueSettled: queues[i].length ? queues[i][queues[i].length - 1] : null,
+      queueMed: queues[i].length
+        ? queues[i].slice(Math.floor(queues[i].length * 0.6)).sort((a, b) => a - b)[
+            Math.floor(queues[i].slice(Math.floor(queues[i].length * 0.6)).length / 2)
+          ]
         : null,
       meter: { peakLdb: med(peakL), peakRdb: med(peakR), lufs: med(lufs) },
       meterSamples: lufs.length,

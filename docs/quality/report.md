@@ -58,8 +58,58 @@ report, the numbers, the pictures and the feature runs are here.
 | `features/rtt-44100.json` | the same at a 44.1 khz host rate |
 | `features/rtt-96000.json` | the same at a 96 khz host rate |
 | `features/rtt-reconnect.json` | 0.5.1: the stream cut at 7 s, the rtt after it came back |
+| `features/target-48000.json` | 0.5.2: two phones, 120 ms block, the target and the queue |
+| `features/target-44100.json` | the same at a 44.1 khz host rate |
+| `features/target-96000.json` | the same at a 96 khz host rate |
+| `features/target-hard-48000.json` | 0.5.2: the same with a 200 ms block every second |
+| `features/target-hard-44100.json` | the same at a 44.1 khz host rate |
+| `features/target-hard-96000.json` | the same at a 96 khz host rate |
+| `features/target-reconnect.json` | 0.5.2: the stream cut at 7 s, the target back at the floor |
 | `features/meter.json` | the meter against a -20 dbfs sine in one channel |
 | `features/meter-stereo.json` | the meter against the same sine in both channels |
+
+## 0.5.2: the target that ran to the ceiling
+
+at a 44.1 khz host the target climbed to its 400 ms ceiling while the queue sat
+at 20–56 ms and no block was dropped. the growth log from the harness named the
+line: `if (pcm.frames < pcm.target >> 1)` in the player. the test compared the
+queue with half of the *target*, not with a fixed thin line, so one dip raised
+the target, the bar rose with it, and the test then fired on every audio block
+(197 times in one 25 s run), 10 ms at a time, up to the ceiling. the calm rule
+could never pull it back, because the shrink test asked for a queue 100 ms above
+the target.
+
+the context was 48000 hz in every run, so the unit was not the cause: the player
+takes frames out of the same 48 khz stream, and the queue is counted in frames,
+not ms. the repeat rule fired 0 times at 44.1 khz: nothing real happened on the
+line.
+
+the fix: the target moves only on real events. a repeated block raises it at
+once by 50 ms; 5 s without one lets it come back to the floor, 5 ms per 300 ms,
+or 20 ms per 300 ms while it is more than 50 ms above the queue. the thin test
+is gone: growing the target while the player is running adds no audio, it only
+pushes the start of the next page further out.
+
+two phones, 120 ms block on the main thread every second:
+
+| host rate | phone | gaps | target | target max | queue settled | queue median |
+| --- | --- | --- | --- | --- | --- | --- |
+| 48 khz | 0 / 1 | 0 / 0 | 60 / 60 ms | 60 / 60 ms | 98 / 99 ms | 96 / 104 ms |
+| 44.1 khz | 0 / 1 | 0 / 0 | 60 / 60 ms | 60 / 60 ms | 45 / 49 ms | 50 / 53 ms |
+| 96 khz | 0 / 1 | 0 / 0 | 60 / 60 ms | 60 / 60 ms | 94 / 97 ms | 98 / 100 ms |
+
+the same with a 200 ms block every second:
+
+| host rate | phone | gaps | target | target max | queue settled | queue median |
+| --- | --- | --- | --- | --- | --- | --- |
+| 48 khz | 0 / 1 | 0 / 0 | 60 / 60 ms | 60 / 60 ms | 93 / 95 ms | 97 / 99 ms |
+| 44.1 khz | 0 / 1 | 0 / 0 | 60 / 60 ms | 60 / 60 ms | 28 / 32 ms | 43 / 56 ms |
+| 96 khz | 0 / 1 | 0 / 0 | 60 / 60 ms | 60 / 60 ms | 77 / 103 ms | 81 / 102 ms |
+
+every run ends at the 60 ms floor and never above it: `grows {repeat: 0,
+shrink: 0, setup: 1}` in all six. a real cut still raises it, as it should: two
+repeats at 7.5 s took the target to 160 ms, and the calm rule brought it back to
+60 ms by 13.8 s (2 gaps, both during the cut).
 
 ## 0.5.1: the rtt on the lossless path
 

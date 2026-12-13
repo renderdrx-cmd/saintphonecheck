@@ -5,7 +5,7 @@ on the same network. the phone opens a page over the local network, taps once
 (only if the browser asks), and hears the mix. no app, no account, nothing
 leaves the lan.
 
-version 0.5.1.
+version 0.5.2.
 
 ## what it does
 
@@ -20,6 +20,22 @@ version 0.5.1.
   `tools/phone/index.html`.
 - only your LAN, no account, nothing leaves your network. the page says so, and
   the plug-in makes no request to anything outside your network.
+
+## what 0.5.2 fixes
+
+- **the buffer target that ran to its ceiling.** at a 44.1 khz host the target
+  grew to 400 ms while the queue sat at 20–56 ms and no block was dropped. the
+  growth test compared the queue with half of the target, so one dip raised the
+  target and the bar rose with it, block after block. the target now moves only
+  on real events: a repeated block raises it at once, and 5 s without one brings
+  it back to the floor. the harness shows 0 gaps, a 60 ms target and no growth
+  at 48, 44.1 and 96 khz, with a 120 ms and a 200 ms block every second.
+- **the rule keeps its own log.** the page counts every grow and shrink with its
+  reason (repeated block, calm shrink, setup) and `__mix()` returns the log, so
+  the harness prints it. the latency line is unchanged: it still shows the
+  queued audio plus what the browser adds, and never the target.
+- nothing else moved: same floor, same page, same meter, same mono button, same
+  reconnect, same rtt.
 
 ## what 0.5.1 fixes
 
