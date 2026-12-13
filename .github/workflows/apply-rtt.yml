@@ -1,0 +1,19 @@
+name: apply the 0.5.1 rtt patch
+
+# one-off: applies tools/tmp-apply/patch.py to main and removes it. deleted by
+# that same commit, so nothing of it stays in the tree.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: apply and push
+        run: python3 tools/tmp-apply/patch.py
