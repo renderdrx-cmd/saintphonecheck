@@ -5,7 +5,7 @@ on the same network. the phone opens a page over the local network, taps once
 (only if the browser asks), and hears the mix. no app, no account, nothing
 leaves the lan.
 
-version 0.4.0.
+version 0.5.0.
 
 ## what it does
 
@@ -20,6 +20,23 @@ version 0.4.0.
   `tools/phone/index.html`.
 - only your LAN, no account, nothing leaves your network. the page says so, and
   the plug-in makes no request to anything outside your network.
+
+## what 0.5.0 adds
+
+- **a lower buffer, and a number to prove it.** the jitter buffer now starts at
+  **60 ms** instead of 150 ms and never goes below it on a calm line. it still
+  grows by 10 ms when the queue gets thin, still grows at once when it has to
+  repeat a block, and still tops out at 400 ms. it shrinks again by 5 ms only
+  after 5 s without a growth, so a line that stalls every second never gets its
+  buffer taken away. that is about 90–120 ms less delay than 0.4.0 on the same
+  line, with 0 gaps in every run.
+- **the latency line shows the real total.** `latency: 129 ms total · 9 ms rtt`
+  is the audio in the queue plus what the browser adds on its own. it used to
+  show only part of it.
+- **a peak that does not fall.** the meter line holds the highest peak of the
+  last 0.7 s, so a sine at -20 dbfs shows -20.0, not a decayed value.
+- nothing else moved: same page, same look, same meter and mono button, same
+  120 ms floor rule for the player never stopping, same 400 ms ceiling.
 
 ## what 0.4.0 adds
 
@@ -52,8 +69,9 @@ two paths, same port, same page.
   and nothing is processed: the samples the page receives are the samples the
   ring held. on a lan this is 3 mbit/s, which is free.
 - **the jitter buffer** is the part that makes it playable on wifi. it starts at
-  150 ms, has a 120 ms floor, grows by 10 ms whenever the queue gets thin, and
-  shrinks by 5 ms every second it does not. the player reads from a queue that
+  the floor (60 ms), has that same floor under it, grows by 10 ms whenever the
+  queue gets thin, 50 ms more when it ever has to repeat a block, and shrinks by
+  5 ms only after 5 s without a growth. the player reads from a queue that
   is allocated once: no allocation, no timer and no network wait on the audio
   clock. if the queue does empty, it repeats the last block with a 21 ms fade
   and keeps the graph running, and adds one to the stutter counter. it never
@@ -104,6 +122,35 @@ which is 3 lu more because the two channels add up.
 reconnect: with the stream cut at 7 s the page showed `reconnecting`, came back
 by itself, and the gap counter went from 0 to 1, not more.
 
+### the delay, and the floor under it (0.5.0)
+
+what the delay is made of on the lossless path, each part measured in the
+harness (`docs/quality/features/`), not estimated:
+
+| part | how it is measured | 0.5.0 |
+| --- | --- | --- |
+| buffer floor | the page's own `target`, set by the floor | 60 ms |
+| audio queued when the sample was taken | `queuedMs`, frames in the queue | 72–109 ms |
+| wire, one way | half of one http round trip to `/api/info` | 4–10 ms (loopback here) |
+| what the browser adds | `baseLatency` + `outputLatency` | 42 ms (10 + 32, this vm) |
+| **total the page reports** | queued + browser | **91–153 ms** |
+| opus path | not measurable here, no audio device | its own jitter buffer (60 ms target) + decode |
+
+the floor itself was found by running the same harness at four floors, two pages
+at once, and counting gaps:
+
+| floor | 120 ms block every second | 200 ms block every second |
+| --- | --- | --- |
+| 80 ms | 0 gaps (3 rates) | 0 gaps (3 rates) |
+| 60 ms | 0 gaps (3 rates) | 0 gaps (3 rates) |
+| 50 ms | 1 gap at 44.1 khz | 0 gaps |
+| 40 ms | 1 gap at 44.1 khz | 1 gap at 44.1 khz |
+
+so 60 ms is the lowest floor that held in the hard case, and it is the default.
+the break point is below it: 50 ms already drops a block at a 44.1 khz host
+rate, and 40 ms drops one in both cases. the floor is not lowered for opus: that
+path does not use this buffer at all.
+
 ## install
 
 1. copy `saintphonecheck.vst3` into `C:\Program Files\Common Files\VST3\`.
@@ -136,8 +183,8 @@ are the parts that need his machine and his ears:
 - a real iphone or android: the silent switch, one tap on ios, the meter and the
   mono button by touch, and whether the reconnect works when the phone's screen
   goes off or the phone leaves the room.
-- the sound itself over his wifi: the numbers here say the samples arrive, not
-  that his room hears them well.
+- the delay in his own room now that the buffer is 60 ms: the numbers here say
+  the samples arrive, not how quick it feels to him on his keyboard.
 
 ## build
 
@@ -156,12 +203,12 @@ the github actions workflow builds the windows x64 bundle and uploads
 - `tools/measure.mjs` — playwright harness that connects the pages and prints
   the measured audio delay and round trip.
 - `tools/quality.mjs` — records what the phone page receives, as a wav.
-- `tools/quality/features.mjs` — the 0.4.0 runs: meter, mono, two pages, a cut
-  stream and a reconnect, all against the real engine.
+- `tools/quality/features.mjs` — the feature runs: meter, mono, two pages, a cut
+  stream and a reconnect, all against the real engine, plus the delay parts.
 - `tools/quality/make_source.py`, `tools/quality/analyze.py` — make the test
   signal, then compare the recording with it (null test, snr, gaps, spectrogram).
 - `tools/quality/gaprun.sh`, `tools/quality/features.sh` — the long runs at each
-  host rate, and the feature runs.
+  host rate, and the feature and floor runs (`PHASE=hard FLOOR=50`).
 - `cargo run --bin streamtest` — headless run of the same engine the plug-in
   uses, with a 440 hz test tone instead of the daw. set `SPC_WAV=` to feed it a
   wav file instead, and `SPC_RATE=` for a host rate other than 48 khz.
@@ -174,11 +221,11 @@ measured here: chromium headless with an iphone user agent, phone page against
 
 - lossless path, page against `streamtest`: 3 072 kbps on the wire, 0 gaps in
   62 s at 48 khz, 44.1 khz and 96 khz, 0 gaps with the page blocked 120 ms every
-  second, 0 gaps with two phones and mono on, jitter buffer settled at its 120 ms
-  floor.
-- audio delay on the phone page: 150 ms at the start, then the buffer settles at
-  120 ms; on top of that the browser adds its own output latency. latency has
-  not been tuned: stability comes first.
+  second, 0 gaps with two phones and mono on, jitter buffer settled at 60 ms.
+- audio delay on the phone page, 0.5.0: 60 ms of buffer at rest, plus about
+  42 ms of browser output in this vm, plus the wire. 91–153 ms total measured,
+  where 0.4.0 measured 161–232 ms of queue. the floor was found by measurement,
+  not by taste: see the table above.
 - opus path: 320 kbps target, 294 kbps measured on the sweep, 50.9 db round trip
   in the engine.
 - both ends ran on one computer, so the network part is loopback. over wifi
@@ -196,3 +243,7 @@ not tested:
 - the windows firewall prompt.
 - the editor drawing the phone count on windows, since the editor needs a
   graphics library this vm does not have.
+
+## license
+
+MIT, see [LICENSE](LICENSE). `Cargo.toml` says `license = "MIT"`.
