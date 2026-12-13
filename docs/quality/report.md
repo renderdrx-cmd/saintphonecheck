@@ -71,7 +71,7 @@ report, the numbers, the pictures and the feature runs are here.
 
 ## 0.5.3: the audit, and four fixes
 
-the audit is in `docs/audit.md`. it found 18 items: 2 unsafe, 3 broken (one
+the audit is in `docs/audit.md`. it found 18 items: 2 unsafe, 2 broken (one
 rare), and the rest cosmetic or dead code. four are fixed, the rest are written
 down and left. one test per fixed item:
 
