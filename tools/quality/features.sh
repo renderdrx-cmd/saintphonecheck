@@ -46,8 +46,10 @@ run() {
     ss -ltn | grep -q 8765 && break
     sleep 0.25
   done
-  echo "=== $name (host rate $rate)"
-  ( cd "$PLAYWRIGHT_DIR" && env OUT="$OUT" BASE="$BASE" NAME="$name" "$@" node features.mjs > "$OUT/$name.log" 2>&1 )
+  # the token the plugin puts in its address; the page needs it, or /pcm is 403
+  TOKEN=$(grep -o 's=[0-9a-f]*' "$OUT/server-$name.log" | head -1 | cut -d= -f2)
+  echo "=== $name (host rate $rate, token ${TOKEN:-none})"
+  ( cd "$PLAYWRIGHT_DIR" && env OUT="$OUT" BASE="$BASE" NAME="$name" PAGE_TOKEN="$TOKEN" "$@" node features.mjs > "$OUT/$name.log" 2>&1 )
   echo "runner exit $?"
   python3 - "$OUT/$name.json" <<'PY'
 import json, sys
@@ -85,6 +87,30 @@ if [ "$PHASE" = "all" ] || [ "$PHASE" = "hard" ]; then
   for rate in $RATES; do
     run "hard-$rate${FLOOR:+-floor$FLOOR}" "$SOURCE" "$rate" PAGES=2 STALL=200 SECONDS=25 MONO_AT=8
   done
+fi
+
+# the token: the audio and the api must be refused without it, and the page
+# itself must still load
+if [ "$PHASE" = "all" ] || [ "$PHASE" = "auth" ]; then
+  stop_server
+  SPC_WAV="$SOURCE" SPC_RATE=48000 "$BIN" > "$OUT/server-auth.log" 2>&1 &
+  for _ in $(seq 1 60); do
+    ss -ltn | grep -q 8765 && break
+    sleep 0.25
+  done
+  TOKEN=$(grep -o 's=[0-9a-f]*' "$OUT/server-auth.log" | head -1 | cut -d= -f2)
+  no_pcm=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/pcm")
+  ok_pcm=$(curl -s -m 1 -o /dev/null -w '%{http_code}' "$BASE/pcm?s=$TOKEN" || true)
+  no_info=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/info")
+  ok_info=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/info?s=$TOKEN")
+  no_page=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/")
+  echo "=== auth (token ${TOKEN:-none})"
+  echo "  /pcm no token $no_pcm, with token $ok_pcm"
+  echo "  /api/info no token $no_info, with token $ok_info"
+  echo "  / no token $no_page"
+  printf '{"token":"%s","pcmNoToken":%s,"pcmToken":%s,"infoNoToken":%s,"infoToken":%s,"pageNoToken":%s}\n' \
+    "$TOKEN" "$no_pcm" "$ok_pcm" "$no_info" "$ok_info" "$no_page" > "$OUT/auth.json"
+  stop_server
 fi
 
 if [ "$PHASE" = "all" ] || [ "$PHASE" = "reconnect" ]; then

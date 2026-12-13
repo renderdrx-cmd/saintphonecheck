@@ -41,7 +41,10 @@ const log = [];
 phone.on('console', (m) => log.push('phone: ' + m.text()));
 phone.on('pageerror', (e) => log.push('phone error: ' + e.message));
 
-await phone.goto(BASE + '/' + (WANT ? '?path=' + WANT : ''));
+const query = [];
+if (process.env.PAGE_TOKEN) query.push('s=' + process.env.PAGE_TOKEN);
+if (WANT) query.push('path=' + WANT);
+await phone.goto(BASE + '/' + (query.length ? '?' + query.join('&') : ''));
 
 let started = false;
 for (let i = 0; i < 40; i++) {

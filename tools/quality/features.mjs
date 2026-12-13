@@ -24,6 +24,7 @@ const OFFLINE_AT = Number(process.env.OFFLINE_AT || 0);
 const OFFLINE_FOR = Number(process.env.OFFLINE_FOR || 3);
 const WANT = process.env.PATH || '';
 const FLOOR = process.env.FLOOR || ''; // ask the page for another buffer floor
+const TOKEN = process.env.PAGE_TOKEN || ''; // the ?s= from the plugin's address
 const IPHONE_UA =
   'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1';
 
@@ -53,6 +54,7 @@ for (let i = 0; i < PAGES; i++) {
   page.on('console', (m) => log.push('phone' + i + ': ' + m.text()));
   page.on('pageerror', (e) => log.push('phone' + i + ' error: ' + e.message));
   const query = [];
+  if (TOKEN) query.push('s=' + TOKEN);
   if (WANT) query.push('path=' + WANT);
   if (FLOOR) query.push('floor=' + FLOOR);
   await page.goto(BASE + '/' + (query.length ? '?' + query.join('&') : ''));
@@ -154,7 +156,8 @@ if (STALL > 0) {
 const final = await Promise.all(phones.map(mix));
 // what the plugin editor reads: the same count, from /api/info
 const info = await phones[0].page.evaluate(async () => {
-  const r = await fetch('/api/info', { cache: 'no-store' });
+  const token = window.__mix().session;
+  const r = await fetch('/api/info?s=' + encodeURIComponent(token), { cache: 'no-store' });
   return r.json();
 }).catch(() => null);
 

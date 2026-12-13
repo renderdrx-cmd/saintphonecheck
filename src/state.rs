@@ -100,6 +100,10 @@ pub struct Shared {
     pub packets: AtomicU64,
     /// the address to type on the phone
     pub address: Mutex<String>,
+    /// the secret in that address. every request that carries audio or the
+    /// api has to present it, so a device that never scanned the qr code
+    /// cannot listen to the mix.
+    pub token: Mutex<String>,
     /// the phone page that polls right now
     pub connected: Mutex<Option<Arc<PhoneLink>>>,
     pub stop: AtomicBool,
@@ -123,6 +127,7 @@ impl Shared {
             port_busy: AtomicBool::new(false),
             packets: AtomicU64::new(0),
             address: Mutex::new(String::new()),
+            token: Mutex::new(String::new()),
             connected: Mutex::new(None),
             stop: AtomicBool::new(false),
             sample_rate: AtomicU32::new(48000),

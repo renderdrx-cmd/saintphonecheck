@@ -5,6 +5,8 @@
 //! them into a TrackLocalStaticSample. WebRTC does DTLS, SRTP and ICE with
 //! local candidates only: no STUN, no TURN, nothing outside the LAN.
 
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -63,7 +65,13 @@ fn run(shared: Arc<Shared>, consumer: Consumer) {
     };
     let _ = listener.set_nonblocking(true);
 
-    let address = format!("http://{}:{}/", lan_ip(), PORT);
+    // one secret per instance, in the qr code and in the address. without it
+    // /pcm and the api answer 403, so a device that never scanned the qr code
+    // cannot listen to the mix. eight hex digits is 4 billion tries, and a lan
+    // request is not free.
+    let token = new_token();
+    *shared.token.lock().unwrap() = token.clone();
+    let address = format!("http://{}:{}/?s={}", lan_ip(), PORT, token);
     *shared.address.lock().unwrap() = address;
 
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -98,6 +106,18 @@ fn lan_ip() -> String {
     "127.0.0.1".to_string()
 }
 
+/// Eight random hex digits from the standard library's seeded hasher: no new
+/// dependency, and the seed comes from the operating system.
+fn new_token() -> String {
+    let mut hasher = RandomState::new().build_hasher();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    hasher.write_u128(nanos);
+    format!("{:08x}", (hasher.finish() & 0xffff_ffff) as u32)
+}
+
 fn num_env(name: &str) -> Option<i32> {
     std::env::var(name).ok().and_then(|v| v.parse().ok())
 }
@@ -125,7 +145,8 @@ async fn pump(shared: Arc<Shared>, mut rx: UnboundedReceiver<Signal>, consumer: 
         }
         e
     });
-    let mut resampler = Resampler::new(shared.sample_rate.load(Ordering::Relaxed) as f64);
+    let mut host_rate = shared.sample_rate.load(Ordering::Relaxed);
+    let mut resampler = Resampler::new(host_rate as f64);
     // 20 ms unless asked otherwise; SPC_FRAME_MS is for the bisect harness
     let frame_ms: u64 = std::env::var("SPC_FRAME_MS")
         .ok()
@@ -142,6 +163,15 @@ async fn pump(shared: Arc<Shared>, mut rx: UnboundedReceiver<Signal>, consumer: 
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     while !shared.stopped() {
+        // the host can change its rate with a phone already connected. the
+        // resampler has to follow, or the stream plays at the wrong speed from
+        // then on and the phone's queue runs away.
+        let rate_now = shared.sample_rate.load(Ordering::Relaxed);
+        if rate_now != host_rate && rate_now > 0 {
+            host_rate = rate_now;
+            resampler.set_rate(host_rate as f64);
+        }
+
         tokio::select! {
             _ = ticker.tick() => {}
             incoming = rx.recv() => {
@@ -217,6 +247,8 @@ async fn pump(shared: Arc<Shared>, mut rx: UnboundedReceiver<Signal>, consumer: 
             continue;
         };
         let Some(encoder) = encoder.as_mut() else {
+            // no encoder: keep nothing, or the buffer grows for ever
+            pcm.clear();
             continue;
         };
 
@@ -548,6 +580,40 @@ mod tests {
             assert_eq!(seams, 0, "{rate} hz: {seams} seams, worst step error {worst:.3}");
         }
     }
+
+    /// A rate change on the host must be picked up: one second of input gives
+    /// one second of output at the new rate too, not at the old one.
+    #[test]
+    fn resampler_follows_a_rate_change() {
+        fn run(resampler: &mut Resampler, rate: f64, out: &mut Vec<f32>) {
+            let frames = rate as usize;
+            let block = 480usize;
+            let mut done = 0usize;
+            while done < frames {
+                let n = block.min(frames - done);
+                let mut buf = Vec::with_capacity(n * 2);
+                for _ in 0..n {
+                    buf.push(0.0);
+                    buf.push(0.0);
+                }
+                resampler.push(&buf, out);
+                done += n;
+            }
+        }
+
+        let mut resampler = Resampler::new(48000.0);
+        let mut out = Vec::new();
+        run(&mut resampler, 48000.0, &mut out);
+        let first = out.len() / 2;
+        resampler.set_rate(96000.0);
+        run(&mut resampler, 96000.0, &mut out);
+        let second = out.len() / 2 - first;
+        assert!((first as i64 - 48000).abs() <= 2, "{first} frames at 48 khz");
+        assert!(
+            (second as i64 - 48000).abs() <= 2,
+            "{second} frames at 96 khz after the change"
+        );
+    }
 }
 
 /// Linear resampling from the host rate to 48 kHz. The host rate is often
@@ -560,12 +626,23 @@ struct Resampler {
 
 impl Resampler {
     fn new(source_rate: f64) -> Self {
-        let rate = if source_rate > 0.0 { source_rate } else { 48000.0 };
-        Self {
-            step: rate / RATE,
+        let mut this = Self {
+            step: 1.0,
             position: 0.0,
             last: None,
-        }
+        };
+        this.set_rate(source_rate);
+        this
+    }
+
+    /// Follow a new host rate. The read position starts again: the samples in
+    /// hand were recorded at the old rate, and one tick of a seam is better
+    /// than a stream that plays at the wrong speed for the rest of the session.
+    fn set_rate(&mut self, source_rate: f64) {
+        let rate = if source_rate > 0.0 { source_rate } else { 48000.0 };
+        self.step = rate / RATE;
+        self.position = 0.0;
+        self.last = None;
     }
 
     /// Resample one block. `position` is fractional and kept across blocks, so

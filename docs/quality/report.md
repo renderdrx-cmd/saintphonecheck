@@ -65,8 +65,43 @@ report, the numbers, the pictures and the feature runs are here.
 | `features/target-hard-44100.json` | the same at a 44.1 khz host rate |
 | `features/target-hard-96000.json` | the same at a 96 khz host rate |
 | `features/target-reconnect.json` | 0.5.2: the stream cut at 7 s, the target back at the floor |
+| `features/auth-token.json` | 0.5.3: the http codes without and with the token |
 | `features/meter.json` | the meter against a -20 dbfs sine in one channel |
 | `features/meter-stereo.json` | the meter against the same sine in both channels |
+
+## 0.5.3: the audit, and four fixes
+
+the audit is in `docs/audit.md`. it found 18 items: 2 unsafe, 3 broken (one
+rare), and the rest cosmetic or dead code. four are fixed, the rest are written
+down and left. one test per fixed item:
+
+| fix | test | result |
+| --- | --- | --- |
+| the token on the stream and the api | `PHASE=auth` in the harness, real http | `/pcm` 403 without, 200 with; `/api/info` 403 without, 200 with; `/` 200 |
+| the token check itself | `cargo test a_request_without_the_token_is_refused` | ok |
+| the page still loads without a token | `cargo test the_page_loads_without_a_token_but_the_audio_does_not` | ok |
+| the line cap | `cargo test a_line_longer_than_the_cap_is_refused` | ok |
+| the rate change | `cargo test resampler_follows_a_rate_change` | ok |
+
+two phones, 120 ms block on the main thread every second, the page loaded with
+the token like a phone that scanned the qr code:
+
+| host rate | phone | gaps | target | queue settled / median |
+| --- | --- | --- | --- | --- |
+| 48 khz | 0 / 1 | 0 / 0 | 60 / 60 ms | 107 / 107 ms · 95 / 100 ms |
+| 44.1 khz | 0 / 1 | 0 / 0 | 60 / 60 ms | 52 / 53 ms · 65 / 58 ms |
+| 96 khz | 0 / 1 | 0 / 0 | 60 / 60 ms | 101 / 106 ms · 94 / 109 ms |
+
+the same with a 200 ms block every second:
+
+| host rate | phone | gaps | target | queue settled / median |
+| --- | --- | --- | --- | --- |
+| 48 khz | 0 / 1 | 0 / 0 | 60 / 60 ms | 104 / 85 ms · 92 / 85 ms |
+| 44.1 khz | 0 / 1 | 0 / 0 | 60 / 60 ms | 64 / 46 ms · 65 / 46 ms |
+| 96 khz | 0 / 1 | 0 / 0 | 60 / 60 ms | 89 / 135 ms · 86 / 120 ms |
+
+every run: 0 gaps, target and target max 60 ms, no growth. the audio callback
+was not touched by any of this.
 
 ## 0.5.2: the target that ran to the ceiling
 

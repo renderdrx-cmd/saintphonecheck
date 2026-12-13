@@ -188,8 +188,16 @@
 
   // ---- helpers ------------------------------------------------------------
 
+  // every request that carries audio or the api has to present the token from
+  // the qr url. the server answers 403 without it, so a phone that never
+  // scanned the code cannot listen. the page itself loads without it.
+  function withToken(pathname) {
+    if (!session) return pathname;
+    return pathname + (pathname.indexOf('?') < 0 ? '?' : '&') + 's=' + encodeURIComponent(session);
+  }
+
   function post(pathname, body) {
-    return fetch(pathname, {
+    return fetch(withToken(pathname), {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
@@ -456,7 +464,7 @@
       var res = null;
       streamAbort = typeof AbortController === 'function' ? new AbortController() : null;
       try {
-        res = await fetch('/pcm', {
+        res = await fetch(withToken('/pcm'), {
           cache: 'no-store',
           signal: streamAbort ? streamAbort.signal : undefined
         });
@@ -640,7 +648,7 @@
     if (now - lastWireAt < 5000) return;
     lastWireAt = now;
     var t0 = performance.now();
-    fetch('/api/info', { cache: 'no-store' }).then(function () {
+    fetch(withToken('/api/info'), { cache: 'no-store' }).then(function () {
       var ms = performance.now() - t0;
       linkMs = ms;
       wireMs = ms / 2;
@@ -853,7 +861,7 @@
       while (sid) {
         var r;
         try {
-          var res = await fetch('/api/poll?sid=' + encodeURIComponent(sid), { cache: 'no-store' });
+          var res = await fetch(withToken('/api/poll?sid=' + encodeURIComponent(sid)), { cache: 'no-store' });
           if (!res.ok) throw new Error('poll ' + res.status);
           r = await res.json();
         } catch (e) {
@@ -980,7 +988,7 @@
     publishSession(session);
     var override = new URLSearchParams(location.search).get('path');
     try {
-      var info = await (await fetch('/api/info', { cache: 'no-store' })).json();
+      var info = await (await fetch(withToken('/api/info'), { cache: 'no-store' })).json();
       path = override === 'opus' ? 'opus' : (info.path === 'opus' ? 'opus' : 'lossless');
     } catch (e) {
       path = override === 'opus' ? 'opus' : 'lossless';

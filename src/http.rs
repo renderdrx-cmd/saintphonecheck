@@ -43,6 +43,7 @@ fn reply(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) {
     let reason = match status {
         200 => "OK",
         204 => "No Content",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         _ => "OK",
@@ -72,7 +73,7 @@ fn handle(mut stream: TcpStream, tx: UnboundedSender<Signal>, shared: Arc<Shared
     };
 
     let mut request_line = String::new();
-    if reader.read_line(&mut request_line).is_err() {
+    if read_line_limited(&mut reader, &mut request_line, MAX_LINE).is_err() {
         return;
     }
 
@@ -81,12 +82,16 @@ fn handle(mut stream: TcpStream, tx: UnboundedSender<Signal>, shared: Arc<Shared
     let target = parts.next().unwrap_or("/").to_string();
 
     let mut content_length = 0usize;
+    let mut header_bytes = 0usize;
     loop {
         let mut header = String::new();
-        match reader.read_line(&mut header) {
+        match read_line_limited(&mut reader, &mut header, MAX_LINE) {
             Ok(0) => break,
-            Ok(_) => {}
-            Err(_) => break,
+            Ok(n) => header_bytes += n,
+            Err(_) => return,
+        }
+        if header_bytes > MAX_HEADERS {
+            return;
         }
         let line = header.trim_end();
         if line.is_empty() {
@@ -107,6 +112,13 @@ fn handle(mut stream: TcpStream, tx: UnboundedSender<Signal>, shared: Arc<Shared
         Some((p, q)) => (p.to_string(), q.to_string()),
         None => (target.clone(), String::new()),
     };
+
+    // the page itself carries no audio and no state; every request that does
+    // has to present the token from the qr url
+    if !open_path(&path) && !authorized(&shared, &query) {
+        reply_json(&mut stream, 403, &serde_json::json!({ "error": "forbidden" }));
+        return;
+    }
 
     match (method.as_str(), path.as_str()) {
         ("GET", "/") | ("GET", "/index.html") => {
@@ -171,6 +183,61 @@ fn pcm(mut stream: TcpStream, shared: &Arc<Shared>) {
     }
 
     shared.pcm_clients.lock().unwrap().retain(|(cid, _)| *cid != id);
+}
+
+/// The page itself may load without the token: it is a static file and has no
+/// audio, no counters and no state.
+fn open_path(path: &str) -> bool {
+    matches!(path, "/" | "/index.html" | "/favicon.ico")
+}
+
+/// True when the request carries the instance's token. An empty token means the
+/// server never started, so nothing is allowed.
+fn authorized(shared: &Shared, query: &str) -> bool {
+    let token = match shared.token.lock() {
+        Ok(token) => token.clone(),
+        Err(_) => return false,
+    };
+    !token.is_empty() && query_value(query, "s").as_deref() == Some(token.as_str())
+}
+
+const MAX_LINE: usize = 8 * 1024;
+const MAX_HEADERS: usize = 32 * 1024;
+
+/// `BufRead::read_line`, but it stops at `max` bytes instead of growing without
+/// a limit. One client that never sends a newline must not be able to run the
+/// whole process out of memory with one request.
+fn read_line_limited<R: BufRead>(
+    reader: &mut R,
+    out: &mut String,
+    max: usize,
+) -> std::io::Result<usize> {
+    out.clear();
+    loop {
+        let filled = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(err) => return Err(err),
+        };
+        if filled.is_empty() {
+            return Ok(out.len());
+        }
+        let (take, done) = match filled.iter().position(|b| *b == b'\n') {
+            Some(at) => (at + 1, true),
+            None => (filled.len(), false),
+        };
+        if out.len() + take > max {
+            reader.consume(take);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "line too long",
+            ));
+        }
+        out.push_str(&String::from_utf8_lossy(&filled[..take]));
+        reader.consume(take);
+        if done {
+            return Ok(out.len());
+        }
+    }
 }
 
 fn query_value(query: &str, key: &str) -> Option<String> {
@@ -251,4 +318,42 @@ fn poll(stream: &mut TcpStream, shared: &Arc<Shared>, query: &str) {
     }
     out.push_str("]}");
     reply(stream, 200, "application/json; charset=utf-8", out.as_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_without_the_token_is_refused() {
+        let shared = Shared::new();
+        *shared.token.lock().unwrap() = "0a1b2c3d".to_string();
+        assert!(!authorized(&shared, ""));
+        assert!(!authorized(&shared, "s="));
+        assert!(!authorized(&shared, "s=00000000"));
+        assert!(!authorized(&shared, "sid=p1&s=0a1b2c3"));
+        assert!(authorized(&shared, "s=0a1b2c3d"));
+        assert!(authorized(&shared, "sid=p1&s=0a1b2c3d"));
+    }
+
+    #[test]
+    fn a_line_longer_than_the_cap_is_refused() {
+        let long = vec![b'a'; MAX_LINE + 1];
+        let mut reader = std::io::BufReader::new(&long[..]);
+        let mut line = String::new();
+        assert!(read_line_limited(&mut reader, &mut line, MAX_LINE).is_err());
+
+        let short = b"GET /pcm HTTP/1.1\r\n";
+        let mut reader = std::io::BufReader::new(&short[..]);
+        assert_eq!(read_line_limited(&mut reader, &mut line, MAX_LINE).unwrap(), 19);
+        assert_eq!(line, "GET /pcm HTTP/1.1\r\n");
+    }
+
+    #[test]
+    fn the_page_loads_without_a_token_but_the_audio_does_not() {
+        assert!(open_path("/"));
+        assert!(open_path("/index.html"));
+        assert!(!open_path("/pcm"));
+        assert!(!open_path("/api/info"));
+    }
 }

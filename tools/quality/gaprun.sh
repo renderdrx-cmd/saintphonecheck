@@ -37,9 +37,10 @@ for rate in $RATES; do
     ss -ltn | grep -q 8765 && break
     sleep 0.25
   done
-  echo "=== host rate $rate hz, $DURATION s, stall ${STALL} ms"
+  TOKEN=$(grep -o 's=[0-9a-f]*' "$OUT/server-$rate.log" | head -1 | cut -d= -f2)
+  echo "=== host rate $rate hz, $DURATION s, stall ${STALL} ms, token ${TOKEN:-none}"
   ( cd "$PLAYWRIGHT_DIR" && SECONDS="$DURATION" STALL="$STALL" OUT="$OUT" BASE="$BASE" \
-      NAME="rate-$rate" node quality.mjs > "$OUT/rate-$rate.log" 2>&1 )
+      PAGE_TOKEN="$TOKEN" NAME="rate-$rate" node quality.mjs > "$OUT/rate-$rate.log" 2>&1 )
   echo "runner exit $?"
   grep -E '"(path|seconds|stutter|overruns|bufferMs|wireKbps|receivedFrames|error)"' "$OUT/rate-$rate.log"
   stop_server

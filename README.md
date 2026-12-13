@@ -5,7 +5,7 @@ on the same network. the phone opens a page over the local network, taps once
 (only if the browser asks), and hears the mix. no app, no account, nothing
 leaves the lan.
 
-version 0.5.2.
+version 0.5.3.
 
 ## what it does
 
@@ -20,6 +20,28 @@ version 0.5.2.
   `tools/phone/index.html`.
 - only your LAN, no account, nothing leaves your network. the page says so, and
   the plug-in makes no request to anything outside your network.
+
+## what 0.5.3 fixes
+
+- **the audio needs the code from the qr.** `GET /pcm` had no token, so any
+  device on the same wifi could open `http://<pc>:8765/pcm` and hear the mix
+  without scanning anything. every instance now makes a random eight digit
+  code, puts it in the qr code and in the address, and refuses `/pcm` and every
+  `/api/*` request without it (403). the page sends it with every request, also
+  after a reconnect. the page itself still loads without the code, so a visitor
+  sees the page and hears nothing.
+- **a long line cannot kill the plug-in.** the request line and the headers are
+  capped at 8 kb each, 32 kb in total. before this, one client could send a
+  line with no newline and grow the DAW process until it died.
+- **a sample rate change is followed.** the stream thread built its resampler
+  once at start, so a host rate change with a phone connected made the phone
+  play at the wrong speed. it now reads the host rate every tick and rebuilds
+  when it changes.
+- **no leak when opus cannot start.** if the encoder failed to open and a
+  webrtc peer was connected, the resampled buffer was never cleared; it is now.
+- nothing else moved: same page, same look, same 60 ms floor, same meter, same
+  mono button, same reconnect, same latency line, same opus fallback. the audit
+  is in `docs/audit.md`.
 
 ## what 0.5.2 fixes
 
