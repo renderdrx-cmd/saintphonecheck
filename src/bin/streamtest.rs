@@ -62,9 +62,18 @@ fn main() {
     }
     println!("ctrl+c to stop");
 
+    // how fast the source runs against the wall clock. 1.0 is a host in real
+    // time; SPC_TEMPO=0.98 is a phone whose own clock is two percent fast, and
+    // then the page has to hold its buffer against a real drift
+    let tempo: f64 = std::env::var("SPC_TEMPO")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v: &f64| (0.5..=1.5).contains(v))
+        .unwrap_or(1.0);
+
     // 2 ms of host audio per tick: real time, like a host does
     let block = (host_rate / 500).max(16) as usize;
-    println!("host rate: {host_rate} hz, {block} frames per 2 ms tick");
+    println!("host rate: {host_rate} hz, {block} frames per 2 ms tick, source tempo {tempo}");
     let mut left = vec![0f32; block];
     let mut right = vec![0f32; block];
     let mut phase = 0.0f64;
@@ -128,7 +137,7 @@ fn main() {
         // really takes 2.1 ms feeds 5 % too little audio and every buffer in
         // the chain drains, which looks exactly like a stutter
         ticked += 1;
-        let due = started + Duration::from_micros(ticked * 2000);
+        let due = started + Duration::from_micros((ticked as f64 * 2000.0 / tempo) as u64);
         let now = Instant::now();
         if due > now {
             std::thread::sleep(due - now);
