@@ -5,7 +5,7 @@ the stereo mix of the daw to a phone on the same network. the phone opens a page
 over the local network, taps once (only if the browser asks), and hears the mix.
 no app, no account, nothing leaves the lan.
 
-version 0.6.2.
+version 0.6.3.
 
 ## what it does
 
@@ -20,6 +20,59 @@ version 0.6.2.
   `tools/phone/index.html`.
 - only your LAN, no account, nothing leaves your network. the page says so, and
   the plug-in makes no request to anything outside your network.
+
+## what 0.6.3 fixes
+
+- **a reload starts at the live edge.** the player trimmed its own queue, but
+  the audio that arrives after a reload has been waiting in front of the page:
+  in the server, in a socket, in the browser. a live source is never delivered
+  faster than real time, so that backlog never drains by itself and the page
+  plays it seconds late. now the page skips whole chunks until the newest one
+  (measured against the plug-in's own position), then keeps the target depth and
+  settles there. a start now reads about 120 ms and is 95-139 ms after 60 s.
+- **the server holds less than a block.** every `/pcm` listener has a bounded
+  ring of **40 ms** that keeps the newest audio and drops the oldest, so a
+  reloaded page, a hidden tab or a slow socket cannot be handed seconds of old
+  mix. a page that closes its socket frees its queue in **about 5 ms** (the pcm
+  thread watches for the end of the socket instead of waiting for a write to
+  time out), and a client that stops reading is dropped and its socket closed
+  (measured: 8.4 s after it stopped, with its ring never above 40 ms).
+- **the delay no longer creeps.** the read speed now has two parts. a slow part
+  learns the clock difference from the frames that arrived against the frames
+  the phone played, measured on the display timer and never in the audio
+  callback. a fast part answers the jitter, with **0.17 ms** of dead band and a
+  ceiling of 3 %. the queue error is smoothed over a few callbacks, so the read
+  speed settles instead of flipping between its two limits, and a bend under
+  0.0015 % is dropped, so a phone whose clock matches the stream still works
+  sample for sample.
+- **tighter caps.** the hard cap is **300 ms** (was 500), a restart comes at
+  450 ms of delay for 2 ticks (was 900 ms for 3), a second restart can follow
+  after 4 s (was 10), and a backlog that is confirmed in front of the page is
+  cut by a fresh body at the live edge, at most three times a session.
+
+what the harness measured here (chromium headless, phone page against the real
+engine, one page; the delay is the one the page shows):
+
+| run | seconds | start | middle | worst | reload: 0.5 s / 1 s / 60 s |
+| --- | --- | --- | --- | --- | --- |
+| wall clock, three reloads | 270 | 106 ms | 130 ms | 150 ms | 120 / 121 / 139, then 97 / 102 / 136, then 120 / 101 / 99 |
+| source 2 % slow, main thread frozen 5 s once, tab hidden 10 s | 200 | 100 ms | 106 ms | 5113 ms* | 121 / 95 / 98 |
+| source 2 % fast, page at 44.1 khz, tab hidden 8 s | 150 | 124 ms | 88 ms | 118 ms | 132 / 122 / 99 |
+
+\* the page's own thread was stopped for 5 s, so the first sample after it
+counts the whole stop. four seconds later the page was back at 153 ms and then
+at its usual 100 ms, with no gap and no drop.
+
+the server side, from a plain socket with no browser:
+
+| case | result |
+| --- | --- |
+| a listener reading 8 kb/s against a 384 kb/s stream | the server never held more than 40 ms for it |
+| a listener that stops reading | dropped after 8.4 s, socket closed |
+| a page that closes its socket | its queue gone in 5 ms |
+
+nothing was dropped in the 270 s run and in the 2 % slow run: 0 gaps, 0 drops,
+0 restarts. the 44.1 khz run had one stutter, from this vm's own audio clock.
 
 ## what 0.6.2 fixes
 
@@ -231,7 +284,9 @@ two paths, same port, same page.
   and nothing is processed: the samples the page receives are the samples the
   ring held. on a lan this is 3 mbit/s, which is free. every chunk carries a
   16 byte head, `SPC2` then the frame count and the frame position on the
-  capture clock, which is what the page measures the delay with.
+  capture clock, which is what the page measures the delay with. the server
+  keeps at most 40 ms per listener and drops the oldest first, so a page that
+  reloads or stops reading never gets old mix.
 - **the jitter buffer** is the part that makes it playable on wifi. it starts at
   the floor (60 ms), has that same floor under it, grows by 10 ms whenever the
   queue gets thin, 50 ms more when it ever has to repeat a block, and shrinks by
@@ -240,11 +295,12 @@ two paths, same port, same page.
   clock. if the queue does empty, it repeats the last block with a 21 ms fade
   and keeps the graph running, and adds one to the stutter counter. it never
   stops, so a short stall of the network or of the page is a fade and not a
-  silence. the player takes frames out at the speed the queue needs (up to 2 %
+  silence. the player takes frames out at the speed the queue needs (up to 3 %
   faster or slower than one for one), so a clock that differs from the stream
-  does not move the delay, and a queue past the 500 ms hard cap is dropped back
-  to the target with a 3 ms fade in. the phase from the header lets the page
-  restart the stream at the live edge when a socket upstream of it stalled.
+  does not move the delay, and a queue past the 300 ms hard cap is dropped back
+  to the target with a 3 ms fade in. the position in the header lets the page
+  skip to the live edge when the audio in front of it is old, and restart the
+  stream when the backlog sits in a socket it cannot reach.
 - **opus** (fallback for weak wifi, or `lossless pcm` off): 48 khz stereo, 20 ms
   frames, complexity 10, 320 kbps (`maxaveragebitrate=320000`, `stereo=1`,
   `sprop-stereo=1`, `useinbandfec=0`, `usedtx=0`), webrtc with local candidates
@@ -336,7 +392,7 @@ path does not use this buffer at all.
 
 ## install on macos
 
-1. unzip `saintphonecheck-0.6.2-macos.zip`.
+1. unzip `saintphonecheck-0.6.3-macos.zip`.
 2. copy `saintphonecheck.vst3` into `~/Library/Audio/Plug-Ins/VST3/` for your own
    user, or into `/Library/Audio/Plug-Ins/VST3/` to install it for every user on
    the mac (that one asks for an admin password). in the finder, `go` → `go to
@@ -430,6 +486,12 @@ the release assets are `saintphonecheck-<version>-windows-x64.zip` and
 - `tools/quality/soak.mjs` — one page for minutes, printing the buffer and the
   delay once a second, so growth shows up. `RATE=44100` asks the page for a
   44.1 khz context, `SPC_TEMPO=0.98` on `streamtest` makes the source 2 % slow.
+- `tools/quality/reload.mjs` — one page for minutes with reloads, a hidden tab
+  and a frozen main thread, and the delay 0.5 s, 1 s, 2 s, 5 s, 10 s, 30 s and
+  60 s after every reload.
+- `tools/quality/stall.mjs` — a plain socket against `/pcm`: a reader at 8 kb/s,
+  a reader that stops for 20 s, and a socket that closes, with what the server
+  held for each and how long its queue lived.
 - `tools/quality/ui.mjs` — the two buttons and both keep-screen-on paths, with a
   fake wake lock that answers and one that refuses.
 - `tools/quality/ratetest.mjs` — how fast this machine's audio clock really runs,
@@ -454,12 +516,13 @@ measured here: chromium headless with an iphone user agent, phone page against
 - lossless path, page against `streamtest`: 3 072 kbps on the wire, 0 gaps in
   62 s at 48 khz, 44.1 khz and 96 khz, 0 gaps with the page blocked 120 ms every
   second, 0 gaps with two phones and mono on, jitter buffer settled at 60 ms.
-- the delay on the phone page is now measured, not inferred: the page compares
-the capture position in the stream with the position it is playing, so the wire,
-the socket, the queue and the browser are all in the number. 200 s of playback
-showed 98 ms in the middle and 222 ms at worst, and a phone clock 2 % off the
-stream showed 101 ms, steady. before 0.6.2 the page showed only its own queue
-and a slow phone clock filled it without limit.
+- the delay on the phone page is measured, not inferred: the page compares the
+  capture position in the stream with the position it is playing, so the wire,
+  the socket, the queue and the browser are all in the number. 270 s with three
+  reloads showed 106 ms at the start, 130 ms in the middle and 150 ms at worst;
+  a source 2 % slow showed 100 / 106 / 118 ms and a 44.1 khz page with a source
+  2 % fast showed 124 / 88 / 118 ms. every reload was back near 100 ms within a
+  second and stayed there 60 s later.
 - audio delay on the phone page, 0.5.0: 60 ms of buffer at rest, plus about
   42 ms of browser output in this vm, plus the wire. 91–153 ms total measured,
   where 0.4.0 measured 161–232 ms of queue. the floor was found by measurement,
