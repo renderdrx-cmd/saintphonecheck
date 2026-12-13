@@ -122,6 +122,10 @@ pub struct Shared {
     /// pcm chunks sent to listeners, and chunks dropped because one fell behind
     pub pcm_sent: AtomicU64,
     pub pcm_dropped: AtomicU64,
+    /// 48 khz frames captured since the plug-in started. the page compares its
+    /// own play position with it, so it can show the real delay on the phone
+    /// instead of the size of its own queue.
+    pub pcm_pos: AtomicU64,
     /// every connection that is open right now, with its id. a stop shuts the
     /// socket down, so a thread that is blocked in a read or a write leaves at
     /// once instead of waiting for its timeout.
@@ -146,6 +150,7 @@ impl Shared {
             pcm_clients: Mutex::new(Vec::new()),
             pcm_sent: AtomicU64::new(0),
             pcm_dropped: AtomicU64::new(0),
+            pcm_pos: AtomicU64::new(0),
             sockets: Mutex::new(Vec::new()),
             conns: AtomicUsize::new(0),
         })
