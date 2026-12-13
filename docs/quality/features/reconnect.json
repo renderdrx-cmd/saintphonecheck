@@ -1,29 +1,30 @@
 {
-  "listeners": 1,
-  "phonesReported": 1,
-  "path": "lossless",
-  "seconds": 24.33,
-  "stallMs": 0,
-  "monoAt": 0,
-  "offlineAt": 7,
-  "offlineFor": 4,
-  "phones": [
-    {
-      "index": 0,
-      "state": "playing",
-      "states": ["playing", "cut:reconnecting", "cut:playing", "back:playing"],
-      "mono": false,
-      "session": "pmxl328xpb05fik",
-      "reconnecting": false,
-      "reconnects": 1,
-      "help": false,
-      "gaps": 1,
-      "stutters": 1,
-      "overruns": 0,
-      "bufferMs": 400,
-      "meter": { "peakLdb": -6.55, "peakRdb": -6.81, "lufs": -8.13 },
-      "meterSamples": 15,
-      "text": "latency: 82 ms audio · — ms rtt"
-    }
-  ]
+ "listeners": 1,
+ "phonesReported": 1,
+ "path": "lossless",
+ "seconds": 24.33,
+ "stallMs": 0,
+ "monoAt": 0,
+ "offlineAt": 7,
+ "offlineFor": 4,
+ "phones": [
+  {
+   "index": 0,
+   "state": "playing",
+   "states": ["playing", "cut:reconnecting", "cut:playing", "back:playing"],
+   "mono": false,
+   "session": "pmxl328xpb05fik",
+   "reconnecting": false,
+   "reconnects": 1,
+   "help": false,
+   "gaps": 1,
+   "stutters": 1,
+   "overruns": 0,
+   "bufferMs": 400,
+   "floorMs": 60,
+   "meter": { "peakLdb": -6.55, "peakRdb": -6.81, "lufs": -7.93 },
+   "meterSamples": 15,
+   "text": "latency: 79 ms total · — ms rtt"
+  }
+ ]
 }
