@@ -1,0 +1,58 @@
+name: apply 0.5.3
+
+# one-off: applies tools/tmp-apply/ship.py to main. the version bump and the
+# removal of this file go through the api, which may write workflow files.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: apply the files
+        run: python3 tools/tmp-apply/ship.py
+
+      - name: commit and push
+        id: push
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          git checkout -- .github/workflows/build.yml
+          git config user.name saintphonecheck
+          git config user.email cloud@freebuff.local
+          git add -A
+          git rm -q tools/tmp-apply/ship.py
+          git commit -F - <<'MSG'
+          phone: the audit fixes, 0.5.3
+
+          the stream and the api had no token, so any device on the same wifi
+          could listen. every instance now has a random token in the qr code
+          and refuses /pcm and /api without it. a request line or header is
+          capped at 8 kb, a host rate change is followed by the resampler, and
+          the opus path no longer grows its buffer when the encoder is missing.
+
+          🤖 Generated with Codebuff
+          Co-Authored-By: Codebuff <noreply@codebuff.com>
+          MSG
+          git push origin HEAD:main 2>&1 | tee /tmp/push.log
+
+      - name: report a failure
+        if: steps.push.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo 'the 0.5.3 apply failed; the log is below'
+            echo '```'
+            git status --short
+            tail -60 /tmp/push.log 2>/dev/null
+            echo '```'
+          } > /tmp/body.md
+          gh issue create --title '0.5.3: the apply push failed' --body-file /tmp/body.md
