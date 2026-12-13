@@ -209,11 +209,15 @@
   var reconnects = 0;        // times it came back without a scan
 
   var RATE = 48000;          // the stream's sample rate
-  var MAXC_FAR = 0.02;       // the most the read speed may ever be bent
+  var MAXC_FAR = 0.03;       // the most the read speed may ever be bent: 3 %
+  var SLOPE = 8e-5;          // fast correction per frame of queue error
+  var SNAP = 1.5e-5;         // bends smaller than this are dropped: bit exact
+  var DEAD_BAND = 8;         // frames of error left alone: 0.17 ms
   var FADE_IN = 144;         // 3 ms after a dropped block: no click
-  var HARD_CAP_MS = 500;     // the queue may never hold more than this
-  var RESYNC_MS = 900;       // an end-to-end delay this bad means a fresh stream
-  var RESYNC_HOLD = 3;       // ticks in a row before it acts, about 2 s
+  var HARD_CAP_MS = 300;     // the queue may never hold more than this
+  var RESYNC_MS = 450;       // a delay this bad is a backlog, not jitter
+  var RESYNC_HOLD = 2;       // ticks in a row before it acts, about 1.4 s
+  var LIVE_MS = 120;         // a start this far behind seeks the live edge
 
   // ---- helpers ------------------------------------------------------------
 
@@ -460,6 +464,13 @@
       firstFrameAt: 0,  // when the first frame of this stream arrived
       rate: RATE,       // the phone's own rate: it can differ from the stream
       nominal: 1,       // stream frames per output frame, before correction
+      bias: 0,          // learned clock difference, as a speed bend
+      errAvg: 0,        // the queue error, smoothed over a few callbacks
+      calcAt: 0,        // start of the window the clock is learned from
+      calcClock: 0,     // output frames played at that point
+      calcBytes: 0,     // stream frames received at that point
+      calcDrops: 0,     // counters at that point, so a drop skips a window
+      calcStarts: 0,
       step: 1,          // what the player uses right now
       frac: 0,          // fractional read position, kept across blocks
       cap: HARD_CAP_MS * 48, // the hard cap, in frames
@@ -470,6 +481,15 @@
       srcNow: 0,        // where the read head sits on the sender's clock
       posEnd: 0,        // sender position just past the newest frame received
       resyncs: 0,       // times the stream was restarted to cut the delay
+      ups: 0,           // restarts aimed at a backlog in a socket in front
+      lastUpAt: 0,      // when the last of those happened
+      runAt: 0,         // when the player took its first block
+      starts: 0,        // times the player jumped forward to the live edge
+      seek: true,       // trim the next chunk to the newest target
+      chase: false,     // skip whole chunks that are older than the live edge
+      chaseOn: false,   // this episode already counted as a start
+      chaseUntil: 0,    // an episode lasts at most 2 s
+      chased: 0,        // frames skipped doing it
       format: 0         // 1: chunks carry a head, 2: old raw body
     };
   }
@@ -549,28 +569,34 @@
     // before the queue holds a target, play nothing and take nothing: the
     // network fills it, the clock stays quiet
     if (!q.running) {
-      if (q.frames >= q.target) { q.running = true; q.frac = 0; }
+      if (q.frames >= q.target) {
+        q.running = true;
+        q.frac = 0;
+        q.runAt = performance.now();
+      }
       return;
     }
 
     // hold the queue at its target. the phone's clock and the stream clock
     // never run at exactly one speed, and a safari context can be 44.1 khz
     // while the stream is 48, so the player reads a hair faster or slower than
-    // one frame per frame. that is what keeps the delay from growing.
-    // 1 ms of dead band, so a queue that sits on its target is read one for
-    // one, bit for bit. above it the read speeds up, below it it slows down,
-    // in proportion to the error: 10 ms of error is a 1 % correction. a phone
-    // whose clock differs from the stream by a few parts per million only ever
-    // bends by a few thousandths of a percent, which is not audible; a device
-    // that is really off gets more, up to two percent.
+    // one frame per frame. two parts do that: a slow one that learns the clock
+    // difference (so the read speed settles instead of flipping between its
+    // two limits) and a fast one that answers the jitter, with 0.17 ms of dead
+    // band and a ceiling of 3 %. a bend that small is far below what a listener
+    // notices (3 % is half a semitone, and the fast part only reaches it while
+    // the queue is 2.5 ms off), and a bend under 0.0015 % is dropped, so a
+    // phone whose clock matches the stream stays sample for sample.
+    // the queue error is smoothed over a few callbacks first: one late callback
+    // must not swing the read speed, only a queue that is really off the target
     var err = q.frames - q.target;
-    var step = q.nominal;
-    if (err > 48 || err < -48) {
-      var corr = err * 1e-4;
-      if (corr > MAXC_FAR) corr = MAXC_FAR;
-      else if (corr < -MAXC_FAR) corr = -MAXC_FAR;
-      step *= 1 + corr;
-    }
+    q.errAvg = q.errAvg * 0.75 + err * 0.25;
+    var e = q.errAvg;
+    var corr = q.bias + (e > DEAD_BAND || e < -DEAD_BAND ? e * SLOPE : 0);
+    if (corr > MAXC_FAR) corr = MAXC_FAR;
+    else if (corr < -MAXC_FAR) corr = -MAXC_FAR;
+    if (corr > -SNAP && corr < SNAP) corr = 0;
+    var step = corr === 0 ? q.nominal : q.nominal * (1 + corr);
     q.step = step;
 
     var need = Math.ceil(n * step) + 2;
@@ -692,6 +718,12 @@
         attempt = 0;
         reconnecting = false;
         hideHelp();
+        // a new body starts at the live edge: skip what the socket already
+        // holds, then keep only the newest target of what it brings
+        pcm.seek = true;
+        pcm.chase = false;
+        pcm.chaseOn = false;
+        pcm.calcAt = 0;
         // the body answered, but nothing is heard until the clock runs and the
         // queue holds a target: never claim 'playing' here
         playing = !!(pcm && pcm.running);
@@ -784,6 +816,38 @@
 
   function pushPcm(bytes, off, frames, pos) {
     var q = pcm;
+    // audio can wait in front of this page: in a socket after a reload, behind
+    // a frozen tab, behind a slow reader. a live source is never delivered
+    // faster than real time, so that backlog never drains by itself: skip the
+    // chunks whole until the live edge, and the newest audio plays. it starts
+    // at the target plus 120 ms of lag and ends when the lag is back to the
+    // target; an episode lasts at most 2 s, so a link that is simply too slow
+    // still gets to play something.
+    if (pos >= 0 && posNow != null) {
+      var lag = posNow + (performance.now() - posAt) * 0.001 * RATE - (pos + frames);
+      if (lag > q.target + LIVE_MS * 48) {
+        if (!q.chase) q.chaseUntil = performance.now() + 2000;
+        q.chase = true;
+      } else if (lag <= q.target) {
+        q.chase = false;
+      }
+      if (q.chase) {
+        if (performance.now() >= q.chaseUntil) {
+          q.chase = false;
+        } else {
+          if (!q.chaseOn) {
+            q.chaseOn = true;
+            q.starts++;
+          }
+          q.chased += frames;
+          return;
+        }
+      }
+      if (q.chaseOn) {
+        q.chaseOn = false;
+        q.fadeIn = FADE_IN;
+      }
+    }
     var room = q.left.length - 1;
     if (frames > room) {
       off += (frames - room) * 8;
@@ -830,11 +894,39 @@
     // where these frames sit on the sender's own clock
     if (pos >= 0) {
       if (q.posEnd > 0 && pos > q.posEnd) q.skipped += pos - q.posEnd;
+      if (q.posEnd > 0 && pos + frames < q.posEnd) {
+        // the sender started again: nothing in the queue belongs to it any more
+        q.posEnd = 0;
+        q.seek = true;
+      }
       q.posEnd = pos + frames;
     }
     q.srcNow = q.posEnd - q.frames;
 
     if (frames && !q.firstFrameAt) q.firstFrameAt = performance.now();
+
+    // a page that just loaded, or a socket that stalled and then burst, can be
+    // handed audio that is already old. keep the newest target and drop the
+    // rest, so the player starts at the live edge and settles to the target
+    // from there instead of playing the oldest block it was given.
+    if (pos >= 0) {
+      var behind = posNow == null
+        ? -1
+        : Math.round(posNow + (performance.now() - posAt) * 0.001 * RATE - (pos + frames));
+      var far = q.target + LIVE_MS * 48;
+      if (q.seek || behind > far) {
+        if (q.frames > q.target) {
+          var cut = q.frames - q.target;
+          q.head = (q.head + cut) & q.mask;
+          q.frames -= cut;
+          q.fadeIn = FADE_IN;
+          q.srcNow = q.posEnd - q.frames;
+          if (cut >= 480) q.starts++;
+        }
+        q.seek = false;
+      }
+      if (behind >= 0 && behind <= far) q.seek = false;
+    }
 
     // the hard cap: audio older than the target goes. a phone that fell behind
     // for a moment comes back to the same delay instead of carrying the hole
@@ -934,6 +1026,7 @@
   var wireMs = null;    // one way, half of the round trip
   var linkMs = null;    // the whole round trip, shown as rtt
   var posNow = null;    // frames the plug-in has captured, from /api/info
+  var heldNow = null;   // frames the server still holds for this page
   var posAt = 0;        // when that number was read
   var lastWireAt = 0;
   var peakMs = 0;       // the worst end-to-end delay of this session
@@ -951,6 +1044,7 @@
       linkMs = ms;
       wireMs = ms / 2;
       if (j && typeof j.pos === 'number') { posNow = j.pos; posAt = performance.now(); }
+      if (j && typeof j.held === 'number') heldNow = j.held;
     }).catch(function () {
       // no answer: keep the last number and ask again at once
       lastWireAt = now - 350;
@@ -987,19 +1081,39 @@
     pcm.fade = 0;
     pcm.fadeIn = 0;
     pcm.firstFrameAt = 0;
+    pcm.seek = true;
+    pcm.chase = false;
+    pcm.chaseOn = false;
+    pcm.calcAt = 0;
   }
 
   // a delay this bad means something upstream stalled: a socket that filled
   // while the phone was busy, for example. a new request starts at the live
   // edge again, which is the only way to throw that backlog away.
   function watchDelay(now) {
-    var total = path === 'lossless' ? streamDelay() : null;
-    if (total != null && total > RESYNC_MS) {
+    if (path !== 'lossless' || !pcm || !pcm.running) {
+      slowTicks = 0;
+      return;
+    }
+    var total = streamDelay();
+    // a backlog that is not in this page's queue sits in a socket in front of
+    // it, and a live source cannot be drained faster than real time: the only
+    // honest way to cut it is a fresh body, which starts at the live edge
+    var behind = posNow != null && pcm.format === 1
+      ? posNow + (now - posAt) * 0.001 * RATE - pcm.srcNow
+      : null;
+    // three tries a session, twelve seconds apart: if the backlog comes back
+    // every time, the buffer in front of the page is as small as this browser
+    // allows, and cutting the stream again would only chop the sound
+    var upstream = behind != null && behind > 12000 && pcm.frames < pcm.cap &&
+      now - pcm.runAt > 5000 && pcm.ups < 3 && now - pcm.lastUpAt > 12000;
+    if ((total != null && total > RESYNC_MS) || upstream) {
       slowTicks++;
-      if (slowTicks >= RESYNC_HOLD && now - lastResyncAt > 10000) {
+      if (slowTicks >= RESYNC_HOLD && now - lastResyncAt > 4000) {
         slowTicks = 0;
         lastResyncAt = now;
         pcm.resyncs++;
+        if (upstream) { pcm.ups++; pcm.lastUpAt = now; }
         flushPcm();
         cutStream();
         render();
@@ -1007,6 +1121,41 @@
     } else {
       slowTicks = 0;
     }
+  }
+
+  // learn the clock difference from what really happened: over a window of a
+  // few seconds, the frames that arrived against the frames the phone played is
+  // the read speed the queue needs. learned here, on the display timer, and not
+  // in the audio callback, and only from a window with no drop and no jump, so
+  // a skip cannot teach it a wrong speed.
+  function learnClock(now) {
+    if (!pcm) return;
+    if (!pcm.running || pcm.format !== 1) {
+      pcm.calcAt = 0;
+      return;
+    }
+    if (!pcm.calcAt) {
+      pcm.calcAt = now;
+      pcm.calcClock = pcm.clock;
+      pcm.calcBytes = pcm.bytes;
+      pcm.calcDrops = pcm.drops + pcm.starts + pcm.resyncs;
+      return;
+    }
+    if (now - pcm.calcAt < 3000) return;
+    var out = pcm.clock - pcm.calcClock;
+    var arrived = (pcm.bytes - pcm.calcBytes) / 8;
+    var quiet = pcm.drops + pcm.starts + pcm.resyncs === pcm.calcDrops;
+    if (quiet && out > 0 && arrived > 0) {
+      var want = arrived / out;             // stream frames per output frame
+      var rel = want / pcm.nominal - 1;
+      if (rel > MAXC_FAR) rel = MAXC_FAR;
+      else if (rel < -MAXC_FAR) rel = -MAXC_FAR;
+      pcm.bias = pcm.bias * 0.5 + rel * 0.5; // two windows to settle
+    }
+    pcm.calcAt = now;
+    pcm.calcClock = pcm.clock;
+    pcm.calcBytes = pcm.bytes;
+    pcm.calcDrops = pcm.drops + pcm.starts + pcm.resyncs;
   }
 
   function fmtMs(v) {
@@ -1032,6 +1181,7 @@
       showHelp('no sound? tap to start');
       if (ac && ac.state !== 'running') ensureRunning();
     }
+    learnClock(now);
     watchDelay(now);
     watchWake(now);
     measure();
@@ -1263,6 +1413,12 @@
     try {
       var info = await (await fetch(withToken('/api/info'), { cache: 'no-store' })).json();
       path = override === 'opus' ? 'opus' : (info.path === 'opus' ? 'opus' : 'lossless');
+      // the sender's own position, before the first chunk arrives: the page
+      // needs it to tell a fresh start from a socket full of old audio
+      if (typeof info.pos === 'number') {
+        posNow = info.pos;
+        posAt = performance.now();
+      }
     } catch (e) {
       path = override === 'opus' ? 'opus' : 'lossless';
     }
@@ -1547,10 +1703,16 @@
         rate: pcm.rate,
         format: pcm.format,
         step: pcm.step,
+        bias: pcm.bias,
         drops: pcm.drops,
         droppedMs: pcm.droppedMs,
         skipped: pcm.skipped,
         resyncs: pcm.resyncs,
+        starts: pcm.starts,
+        ups: pcm.ups,
+        seek: pcm.seek,
+        chase: pcm.chase,
+        chased: pcm.chased,
         queuedFrames: pcm.frames,
         clock: pcm.clock,
         queuedMs: Math.round((pcm.frames / 48000) * 1000),
@@ -1600,6 +1762,7 @@
           ? Math.round((posNow + (performance.now() - posAt) * 48 - pcm.srcNow) / 48)
           : null,
         posNow: posNow,
+        heldMs: heldNow == null ? null : Math.round(heldNow / 48),
         srcNow: pcm ? Math.round(pcm.srcNow) : null
       },
       reconnecting: reconnecting,
